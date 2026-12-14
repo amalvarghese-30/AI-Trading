@@ -360,6 +360,8 @@ class HistoricalBackfillService:
             "requested_end": r.requested_end.isoformat() if r.requested_end else None,
             "actual_start": r.actual_start.isoformat() if r.actual_start else None,
             "actual_end": r.actual_end.isoformat() if r.actual_end else None,
+            "requested_calendar_span_days": round((r.requested_end - r.requested_start).total_seconds() / 86400.0, 1) if (r.requested_start and r.requested_end) else 0.0,
+            "actual_calendar_span_days": round((r.actual_end - r.actual_start).total_seconds() / 86400.0, 1) if (r.actual_start and r.actual_end) else 0.0,
             "records_received": r.records_received,
             "records_inserted": r.records_inserted,
             "duplicates_detected": r.duplicates_detected,
@@ -369,5 +371,14 @@ class HistoricalBackfillService:
             "started_at": r.started_at.isoformat() if r.started_at else None,
             "completed_at": r.completed_at.isoformat() if r.completed_at else None,
             "status": r.status,
+            "gap_taxonomy": (
+                "COMPLETE_FOR_REQUESTED_RANGE"
+                if r.status == "COMPLETED"
+                else (
+                    "PARTIAL_PROVIDER_RETENTION"
+                    if "retention" in (r.error or "").lower()
+                    else ("PARTIAL_VALIDATION_REJECTED" if (r.invalid_records or 0) > 0 and r.records_inserted == 0 else "PARTIAL_UNKNOWN")
+                )
+            ),
             "error": r.error,
         }

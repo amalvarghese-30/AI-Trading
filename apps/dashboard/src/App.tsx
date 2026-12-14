@@ -38,6 +38,8 @@ export function App() {
   const [recStatus, setRecStatus] = useState<any>(null);
   const [optColStatus, setOptColStatus] = useState<any>(null);
   const [dailyReport, setDailyReport] = useState<any>(null);
+  const [researchJobs, setResearchJobs] = useState<any>(null);
+  const [sysOps, setSysOps] = useState<any>(null);
   const [attrOut, setAttrOut] = useState<any>(null);
   const [stratCmp, setStratCmp] = useState<any>(null);
   const [mlEval, setMlEval] = useState<any>(null);
@@ -835,24 +837,28 @@ export function App() {
                   onClick={async () => {
                     setLoading(true);
                     try {
-                      const [cv, jb, rc, oc, dr] = await Promise.all([
+                      const [cv, jb, rc, oc, dr, rj, so] = await Promise.all([
                         apiGet("/api/history/coverage"),
                         apiGet("/api/history/jobs"),
                         apiGet("/api/recorder/status"),
                         apiGet("/api/options/collector/status"),
                         apiGet("/api/research/daily-report"),
+                        apiGet("/api/research/jobs?limit=15"),
+                        apiGet("/api/system/operations"),
                       ]);
                       setHistCoverage(cv);
                       setHistJobs(jb);
                       setRecStatus(rc);
                       setOptColStatus(oc);
                       setDailyReport(dr);
+                      setResearchJobs(rj);
+                      setSysOps(so);
                     } finally { setLoading(false); }
                   }}
                   className="px-3 py-1.5 rounded text-xs font-bold border"
                   style={{ borderColor: "var(--border)" }}
                 >
-                  Refresh Coverage
+                  Refresh Lab &amp; Jobs
                 </button>
                 <button
                   onClick={async () => {
@@ -880,24 +886,75 @@ export function App() {
                   onClick={async () => {
                     setLoading(true);
                     try {
-                      const [at, sc, ml] = await Promise.all([
-                        apiPost(`/api/agents/attribution/run?instrument=${symbol}&timeframe=15m`),
-                        apiPost(`/api/strategies/compare?instrument=${symbol}&timeframe=15m`),
-                        apiPost(`/api/ml/evaluate?instrument=${symbol}&timeframe=15m`),
-                      ]);
-                      setAttrOut(at);
-                      setStratCmp(sc);
-                      setMlEval(ml);
-                    } catch (e: any) { setError(e?.message || "Research suite failed"); }
+                      const j1: any = await apiPost("/api/research/jobs", { job_type: "strategy_compare", instrument: symbol, timeframe: timeframe });
+                      const j2: any = await apiPost("/api/research/jobs", { job_type: "ml_evaluate", instrument: symbol, timeframe: timeframe });
+                      const [rj, so] = await Promise.all([apiGet("/api/research/jobs?limit=15"), apiGet("/api/system/operations")]);
+                      setResearchJobs(rj);
+                      setSysOps(so);
+                      setNotice(`Queued async jobs: ${j1.job_id}, ${j2.job_id}${j1.worker_available ? "" : " (waiting for worker)"}`);
+                    } catch (e: any) { setError(e?.message || "Failed to enqueue research jobs"); }
                     finally { setLoading(false); }
                   }}
                   className="px-3 py-1.5 rounded text-xs font-bold text-white"
                   style={{ background: "var(--up)" }}
                 >
-                  Run Full Attribution &amp; Compare
+                  Queue Async Compare &amp; ML
                 </button>
               </div>
             </div>
+
+            {(researchJobs || sysOps) && (
+              <div className="rounded-lg border p-4 space-y-2 text-xs mono" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold">RESEARCH JOBS &amp; SYSTEM OPERATIONS</span>
+                  {sysOps && (
+                    <div style={{ color: "var(--text-secondary)" }}>
+                      Worker: <StatusBadge status={sysOps.worker?.worker_available ? "ONLINE" : "WORKER_UNAVAILABLE"} /> · DB: {sysOps.db_dialect} · Disk: {sysOps.disk?.used_pct}% ({sysOps.disk?.alert_level}) · Free: {sysOps.disk?.free_mb}MB
+                    </div>
+                  )}
+                </div>
+                {(researchJobs?.jobs || []).length === 0 ? (
+                  <div style={{ color: "var(--text-secondary)" }}>No async research jobs queued yet.</div>
+                ) : (
+                  <div className="space-y-1">
+                    {researchJobs.jobs.slice(0, 8).map((j: any) => (
+                      <div key={j.job_id} className="flex flex-wrap items-center justify-between gap-2 border-b py-1" style={{ borderColor: "var(--border)" }}>
+                        <span>{j.job_id} · {j.job_type} ({j.instrument} {j.timeframe}) · {j.stage || j.status} {j.progress_pct != null ? `${j.progress_pct}%` : ""}</span>
+                        <div className="flex items-center gap-2">
+                          <StatusBadge status={j.status} />
+                          {(j.status === "QUEUED" || j.status === "RUNNING" || j.status === "CLAIMED") && (
+                            <button
+                              onClick={async () => {
+                                await apiPost(`/api/research/jobs/${j.job_id}/cancel`);
+                                setResearchJobs(await apiGet("/api/research/jobs?limit=15"));
+                              }}
+                              className="px-2 py-0.5 rounded border"
+                              style={{ borderColor: "var(--border)" }}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                          {j.status === "SUCCEEDED" && (
+                            <button
+                              onClick={async () => {
+                                const res: any = await apiGet(`/api/research/jobs/${j.job_id}/result`);
+                                if (j.job_type === "strategy_compare") setStratCmp(res.result);
+                                if (j.job_type === "ml_evaluate") setMlEval(res.result);
+                                if (j.job_type === "agent_attribution") setAttrOut(res.result);
+                              }}
+                              className="px-2 py-0.5 rounded border"
+                              style={{ borderColor: "var(--border)" }}
+                            >
+                              Open Result
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs mono">
               <div className="rounded-lg border p-4 space-y-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>

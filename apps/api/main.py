@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -89,9 +89,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ------------------------------------------------------------------ health
     @app.get("/api/health")
     async def health():
+        import os
+
         return {
             "status": "ok",
             "service": "stillworks-api",
+            "version": container.settings.app_version,
+            "commit": os.environ.get("APP_COMMIT", "phase6"),
             "trading_mode": container.settings.trading_mode.value,
             "live_trading_enabled": container.settings.live_trading_enabled,
             "market_data_mode": container.settings.market_data_mode,
@@ -408,10 +412,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         days_back: int = 60,
         _u=Depends(require_role(Role.OWNER, Role.RESEARCHER)),
     ):
+        max_days = 1825 if timeframe == "1d" else 365
         return await container.backfill_service.run_backfill(
             instrument=instrument,
             timeframe=timeframe,
-            days_back=min(max(days_back, 1), 365),
+            days_back=min(max(days_back, 1), max_days),
         )
 
     @app.post("/api/history/jobs/{job_id}/resume")
@@ -524,9 +529,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/news/sources/health")
     async def news_sources_health(_u=Depends(get_current_user)):
+        from sqlalchemy import func, select
+        from packages.db.models import NewsEventRow, NewsSource
         from services.news_intelligence.sources import list_configured_sources
 
-        return {"sources": [s.model_dump(mode="json") for s in list_configured_sources(container.settings)]}
+        with container.db.session() as s:
+            persisted_events = int(s.execute(select(func.count()).select_from(NewsEventRow)).scalar_one() or 0)
+            oldest = s.execute(select(func.min(NewsEventRow.ingested_at))).scalar_one_or_none()
+            newest = s.execute(select(func.max(NewsEventRow.ingested_at))).scalar_one_or_none()
+            db_sources = {r.source_id: r for r in s.execute(select(NewsSource)).scalars().all()}
+
+        out_sources = []
+        for src in list_configured_sources(container.settings):
+            d = src.model_dump(mode="json")
+            row = db_sources.get(src.source_id)
+            d["last_attempted_poll_at"] = row.last_polled_at.isoformat() if (row and row.last_polled_at) else None
+            d["last_successful_poll_at"] = row.last_success_at.isoformat() if (row and row.last_success_at) else None
+            d["consecutive_failures"] = row.consecutive_failures if row else 0
+            d["last_error_class"] = row.last_error if row else None
+            d["health_status"] = (
+                "DISABLED"
+                if not src.enabled
+                else ("DEGRADED" if (row and row.consecutive_failures and row.consecutive_failures >= 3) else "HEALTHY")
+            )
+            out_sources.append(d)
+
+        return {
+            "persisted_event_count": persisted_events,
+            "in_memory_loaded_count": len(getattr(container.news_archive, "_events", {})),
+            "oldest_persisted_at": oldest.isoformat() if oldest else None,
+            "newest_persisted_at": newest.isoformat() if newest else None,
+            "sources": out_sources,
+        }
 
     @app.get("/api/research/readiness")
     async def research_readiness(_u=Depends(get_current_user)):
@@ -543,6 +577,113 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             container.options_collector,
             container.news_archive,
         )
+
+    # ------------------------------------------------- Phase 6 Async Research Jobs
+    @app.post("/api/research/jobs", status_code=202)
+    async def submit_research_job(request: Request, user=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.research.jobs import QueueLimitError, enqueue_job, get_worker_status
+
+        body = await request.json()
+        try:
+            job = enqueue_job(
+                container.db,
+                job_type=str(body.get("job_type", "")),
+                actor=str(getattr(user, "role", "owner")),
+                instrument=str(body.get("instrument", "CRUDEOIL")),
+                timeframe=str(body.get("timeframe", "15m")),
+                params=body.get("params") or {},
+                seed=body.get("seed", 42),
+                cost_schedule_version=getattr(container.settings, "cost_schedule_version", "mcx-crude-2026-v1"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        except QueueLimitError as exc:
+            raise HTTPException(status_code=429, detail=str(exc))
+        ws = get_worker_status(container.db)
+        return {
+            **job,
+            "worker_available": ws["worker_available"],
+            "note": None if ws["worker_available"] else "Job queued; waiting for research worker to come online.",
+        }
+
+    @app.get("/api/research/jobs")
+    async def list_research_jobs(
+        status: str | None = None,
+        job_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        _u=Depends(get_current_user),
+    ):
+        from services.research.jobs import list_jobs
+
+        return list_jobs(container.db, status=status, job_type=job_type, limit=limit, offset=offset)
+
+    @app.get("/api/research/jobs/{job_id}")
+    async def get_research_job(job_id: str, _u=Depends(get_current_user)):
+        from services.research.jobs import get_job
+
+        job = get_job(container.db, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Research job not found")
+        return job
+
+    @app.post("/api/research/jobs/{job_id}/cancel")
+    async def cancel_research_job(job_id: str, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.research.jobs import request_cancel
+
+        job = request_cancel(container.db, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Research job not found")
+        return job
+
+    @app.get("/api/research/jobs/{job_id}/result")
+    async def get_research_job_result(job_id: str, _u=Depends(get_current_user)):
+        from services.research.jobs import get_job
+
+        job = get_job(container.db, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Research job not found")
+        return {
+            "job_id": job["job_id"],
+            "job_type": job["job_type"],
+            "status": job["status"],
+            "instrument": job["instrument"],
+            "timeframe": job["timeframe"],
+            "cost_schedule_version": job["cost_schedule_version"],
+            "seed": job["seed"],
+            "runtime_ms": job["runtime_ms"],
+            "result": job["result_summary"],
+            "error_code": job["error_code"],
+            "error_message": job["error_message"],
+        }
+
+    @app.get("/api/research/worker/status")
+    async def research_worker_status(_u=Depends(get_current_user)):
+        from services.research.jobs import get_worker_status
+
+        return get_worker_status(container.db)
+
+    @app.get("/api/system/operations")
+    async def system_operations(_u=Depends(get_current_user)):
+        import os
+        import shutil
+        from services.research.jobs import get_worker_status
+
+        usage = shutil.disk_usage(".")
+        used_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total else 0.0
+        free_mb = round(usage.free / (1024 * 1024), 1)
+        disk_level = "CRITICAL" if used_pct >= 95 else ("HIGH" if used_pct >= 90 else ("WARNING" if used_pct >= 85 else "OK"))
+        return {
+            "api_version": container.settings.app_version,
+            "commit": os.environ.get("APP_COMMIT", "phase6"),
+            "trading_mode": container.settings.trading_mode.value,
+            "live_trading_enabled": container.settings.live_trading_enabled,
+            "db_dialect": container.db.engine.dialect.name,
+            "disk": {"used_pct": used_pct, "free_mb": free_mb, "alert_level": disk_level},
+            "worker": get_worker_status(container.db),
+            "tick_recorder": container.tick_recorder.status(),
+            "options_collector": container.options_collector.status(),
+        }
 
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket):

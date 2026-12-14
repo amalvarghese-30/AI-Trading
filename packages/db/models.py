@@ -1358,3 +1358,119 @@ class NewsMarketReactionRow(Base):
     max_adverse_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     regime: Mapped[str | None] = mapped_column(MID, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc)
+
+
+# --------------------------------------------------------------------------- #
+# Phase 6: Durable Async Research Jobs & Collector Operations
+# --------------------------------------------------------------------------- #
+class ResearchJobRow(Base):
+    """Durable, lease-managed asynchronous research job."""
+
+    __tablename__ = "research_jobs"
+    __table_args__ = (
+        Index("ix_rjob_status_created", "status", "created_at"),
+        Index("ix_rjob_type_created", "job_type", "created_at"),
+        Index("ix_rjob_lease", "status", "lease_expires_at"),
+    )
+
+    job_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    job_type: Mapped[str] = mapped_column(SHORT, nullable=False)
+    status: Mapped[str] = mapped_column(SHORT, nullable=False, default="QUEUED")
+    actor: Mapped[str] = mapped_column(SHORT, nullable=False, default="system")
+    instrument: Mapped[str] = mapped_column(SHORT, nullable=False, default="CRUDEOIL")
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False, default="15m")
+    dataset_version: Mapped[str | None] = mapped_column(ID, nullable=True)
+    cost_schedule_version: Mapped[str | None] = mapped_column(SHORT, nullable=True)
+    code_version: Mapped[str | None] = mapped_column(SHORT, nullable=True)
+    seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    params_json: Mapped[dict] = mapped_column(JSONColumn, nullable=False)
+    progress_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stage: Mapped[str | None] = mapped_column(MID, nullable=True)
+    stage_detail: Mapped[str | None] = mapped_column(LONG, nullable=True)
+    worker_id: Mapped[str | None] = mapped_column(MID, nullable=True)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    error_code: Mapped[str | None] = mapped_column(SHORT, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_summary: Mapped[dict | None] = mapped_column(JSONColumn, nullable=True)
+    result_ref: Mapped[str | None] = mapped_column(ID, nullable=True)
+    runtime_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)
+
+
+class ResearchJobEventRow(Base):
+    """Ordered stage/checkpoint log for a durable research job."""
+
+    __tablename__ = "research_job_events"
+    __table_args__ = (Index("ix_rjob_ev_job_at", "job_id", "at"),)
+
+    event_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    job_id: Mapped[str] = mapped_column(ID, ForeignKey("research_jobs.job_id", ondelete="CASCADE"), nullable=False)
+    at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)
+    stage: Mapped[str] = mapped_column(MID, nullable=False)
+    status: Mapped[str] = mapped_column(SHORT, nullable=False)
+    progress_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    message: Mapped[str | None] = mapped_column(LONG, nullable=True)
+
+
+class WorkerHeartbeatRow(Base):
+    """Latest health & concurrency state for each research worker instance."""
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(MID, primary_key=True)
+    version: Mapped[str] = mapped_column(SHORT, nullable=False, default="unknown")
+    status: Mapped[str] = mapped_column(SHORT, nullable=False, default="IDLE")
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)
+    last_heartbeat_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)
+    current_job_id: Mapped[str | None] = mapped_column(ID, nullable=True)
+    concurrency: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    last_completed_job_id: Mapped[str | None] = mapped_column(ID, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(LONG, nullable=True)
+
+
+class OptionsCollectionRunRow(Base):
+    """Durable prospective options snapshot collection audit & restart-safe deduplication."""
+
+    __tablename__ = "options_collection_runs"
+    __table_args__ = (
+        UniqueConstraint("bucket_key", name="uq_opt_col_bucket"),
+        Index("ix_opt_col_root_at", "root", "attempted_at"),
+    )
+
+    run_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    root: Mapped[str] = mapped_column(SHORT, nullable=False)
+    bucket_key: Mapped[str] = mapped_column(MID, nullable=False)
+    snapshot_id: Mapped[str | None] = mapped_column(ID, nullable=True)
+    status: Mapped[str] = mapped_column(SHORT, nullable=False)
+    legs_requested: Mapped[int] = mapped_column(Integer, default=0)
+    legs_validated: Mapped[int] = mapped_column(Integer, default=0)
+    legs_rejected: Mapped[int] = mapped_column(Integer, default=0)
+    source_provider: Mapped[str | None] = mapped_column(SHORT, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(LONG, nullable=True)
+    attempted_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)
+
+
+class TickRecordingSessionRow(Base):
+    """Durable recording session metadata for local tick capture."""
+
+    __tablename__ = "tick_recording_sessions"
+
+    session_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)
+    stopped_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    status: Mapped[str] = mapped_column(SHORT, nullable=False, default="RUNNING")
+    stop_reason: Mapped[str | None] = mapped_column(MID, nullable=True)
+    recorded_count: Mapped[int] = mapped_column(Integer, default=0)
+    dropped_count: Mapped[int] = mapped_column(Integer, default=0)
+    bytes_written: Mapped[int] = mapped_column(Integer, default=0)
+    files_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_tick_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    checksum_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)

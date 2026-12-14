@@ -15,7 +15,7 @@ import math
 from datetime import timedelta
 
 import numpy as np
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 
 from packages.common import timeutil
 from packages.common.ids import new_id
@@ -23,8 +23,10 @@ from packages.db.base import Database
 from packages.db.models import (
     AgentAttributionRunRow,
     DatasetVersionRow,
+    NewsEventRow,
     NewsMarketReactionRow,
     OptionsChainSnapshotRow,
+    OptionsCollectionRunRow,
 )
 from packages.schemas.agents import AgentRunContext
 from packages.schemas.enums import DataStatus, Direction
@@ -292,6 +294,7 @@ def compare_strategies(
     timeframe: str = "15m",
     use_cost_model: bool = True,
     contract_multiplier: float = 100.0,
+    progress_cb=None,
 ) -> dict:
     """Compare implemented strategies under identical dataset, execution, and cost schedule."""
 
@@ -318,7 +321,9 @@ def compare_strategies(
     }
 
     rows: list[dict] = []
-    for name, fn in strategies.items():
+    for s_idx, (name, fn) in enumerate(strategies.items()):
+        if progress_cb is not None:
+            progress_cb(name, s_idx, len(strategies))
         bt = run_backtest(
             closed,
             BacktestConfig(run_label=f"cmp-{name}", strategy_id=name, instrument=instrument, costs=costs, data_source_label="historical_db"),
@@ -335,16 +340,21 @@ def compare_strategies(
         gl = abs(sum((t.net_pnl_inr or 0.0) for t in bt.trades if (t.net_pnl_inr or 0.0) < 0))
         pf = round(gp / gl, 3) if gl > 0 else None
         exp = round((net_v / bt.metrics.trade_count), 2) if (net_v is not None and bt.metrics.trade_count > 0) else None
+        tc = bt.metrics.trade_count
+        adequacy = "INSUFFICIENT_SAMPLE" if tc < 10 else ("EXPLORATORY_ONLY" if tc < 30 else "EVALUATION_ELIGIBLE")
+        if not costs.configured:
+            adequacy = "COSTS_UNCONFIGURED"
         rows.append(
             {
                 "strategy_id": name,
-                "trade_count": bt.metrics.trade_count,
+                "trade_count": tc,
+                "sample_adequacy": adequacy,
                 "gross_pnl_inr": tot_gross,
                 "total_costs_inr": tot_costs,
-                "net_pnl_inr": net_v,
+                "net_pnl_inr": net_v if costs.configured else None,
                 "win_rate": wr_v,
                 "profit_factor": pf,
-                "expectancy_inr": exp,
+                "expectancy_inr": exp if costs.configured else None,
                 "max_drawdown_inr": dd_v,
                 "cost_schedule_version": costs.cost_schedule_version,
             }
@@ -449,11 +459,22 @@ class OptionsSnapshotCollector:
         self._enabled = False
 
     def status(self) -> dict:
+        with self._db.session() as s:
+            total_snaps = int(s.execute(select(func.count()).select_from(OptionsChainSnapshotRow)).scalar_one() or 0)
+            last_ok = s.execute(
+                select(OptionsCollectionRunRow)
+                .where(OptionsCollectionRunRow.status == "SUCCEEDED")
+                .order_by(desc(OptionsCollectionRunRow.attempted_at))
+                .limit(1)
+            ).scalar_one_or_none()
+        last_ok_at = last_ok.attempted_at.isoformat() if last_ok else self._last_captured_at
         return {
             "enabled": self._enabled,
+            "operational": total_snaps > 0 and last_ok_at is not None,
             "interval_seconds": self._interval_seconds,
             "captured_count": self._captured_count,
-            "last_captured_at": self._last_captured_at,
+            "total_snapshots_stored": total_snaps,
+            "last_captured_at": last_ok_at,
             "last_error": self._last_error,
         }
 
@@ -466,18 +487,77 @@ class OptionsSnapshotCollector:
         if not force and (ist.weekday() >= 5 or ist.hour < 9):
             return {"status": "SKIPPED_SESSION_CLOSED"}
         bucket = f"{root.upper()}:{now.strftime('%Y-%m-%dT%H:%M')}"
-        if not force and bucket in self._seen_buckets:
-            return {"status": "DUPLICATE_SKIPPED"}
+        if not force:
+            if bucket in self._seen_buckets:
+                return {"status": "DUPLICATE_SKIPPED"}
+            with self._db.session() as s:
+                existing = s.execute(
+                    select(OptionsCollectionRunRow).where(OptionsCollectionRunRow.bucket_key == bucket)
+                ).scalar_one_or_none()
+                if existing:
+                    self._seen_buckets.add(bucket)
+                    return {"status": "DUPLICATE_SKIPPED"}
         try:
             ch = await self._market.options_chain(root)
+            valid_legs = [l for l in ch.legs if l.strike_inr > 0]
+            rejected = len(ch.legs) - len(valid_legs)
+            if not valid_legs:
+                self._last_error = "EMPTY_CHAIN"
+                with self._db.session() as s:
+                    s.add(
+                        OptionsCollectionRunRow(
+                            run_id=new_id("orun"),
+                            root=root.upper(),
+                            bucket_key=f"{bucket}:{new_id('e')}",
+                            status="EMPTY_CHAIN",
+                            legs_requested=len(ch.legs),
+                            legs_validated=0,
+                            legs_rejected=rejected,
+                            source_provider=ch.provenance.provider,
+                            error_message="Provider returned zero valid option legs",
+                            attempted_at=now,
+                        )
+                    )
+                return {"status": "EMPTY_CHAIN", "legs": 0}
             sid = save_options_snapshot(self._db, ch)
             self._seen_buckets.add(bucket)
             self._captured_count += 1
             self._last_captured_at = now.isoformat()
             self._last_error = None
-            return {"snapshot_id": sid, "root": ch.root.value, "legs": len(ch.legs), "data_status": ch.data_status.value}
+            with self._db.session() as s:
+                if force:
+                    bucket_store = f"{bucket}:{new_id('f')}"
+                else:
+                    bucket_store = bucket
+                s.add(
+                    OptionsCollectionRunRow(
+                        run_id=new_id("orun"),
+                        root=ch.root.value,
+                        bucket_key=bucket_store,
+                        snapshot_id=sid,
+                        status="SUCCEEDED",
+                        legs_requested=len(ch.legs),
+                        legs_validated=len(valid_legs),
+                        legs_rejected=rejected,
+                        source_provider=ch.provenance.provider,
+                        attempted_at=now,
+                    )
+                )
+            return {"snapshot_id": sid, "root": ch.root.value, "legs": len(valid_legs), "rejected": rejected, "data_status": ch.data_status.value}
         except Exception as exc:
             self._last_error = f"{type(exc).__name__}: {exc}"
+            with self._db.session() as s:
+                s.add(
+                    OptionsCollectionRunRow(
+                        run_id=new_id("orun"),
+                        root=root.upper(),
+                        bucket_key=f"{bucket}:{new_id('err')}",
+                        status="FAILED",
+                        source_provider="mcx",
+                        error_message=self._last_error[:500],
+                        attempted_at=now,
+                    )
+                )
             return {"status": "FAILED", "error": self._last_error}
 
 
@@ -494,8 +574,11 @@ def build_daily_data_quality_report(
     rec = recorder.status()
     opt = options_collector.status()
     with db.session() as s:
-        opt_total = s.execute(select(OptionsChainSnapshotRow)).scalars().all()
-    news_count = len(getattr(news_archive, "_events", {}))
+        opt_total = int(s.execute(select(func.count()).select_from(OptionsChainSnapshotRow)).scalar_one() or 0)
+        news_persisted = int(s.execute(select(func.count()).select_from(NewsEventRow)).scalar_one() or 0)
+        news_oldest = s.execute(select(func.min(NewsEventRow.ingested_at))).scalar_one_or_none()
+        news_newest = s.execute(select(func.max(NewsEventRow.ingested_at))).scalar_one_or_none()
+    news_in_mem = len(getattr(news_archive, "_events", {}))
     warnings: list[str] = []
     if not any(c.get("target_2000_met") for c in cov):
         warnings.append("15m CRUDEOIL history below initial 2,000-bar research milestone.")
@@ -510,7 +593,11 @@ def build_daily_data_quality_report(
         "quality_grade": grade,
         "candle_coverage": cov,
         "tick_recorder": rec,
-        "options_collector": {**opt, "total_snapshots_stored": len(opt_total)},
-        "news_events_archived": news_count,
+        "options_collector": {**opt, "total_snapshots_stored": opt_total},
+        "news_events_archived": news_persisted,
+        "news_persisted_count": news_persisted,
+        "news_in_memory_loaded_count": news_in_mem,
+        "news_oldest_at": news_oldest.isoformat() if news_oldest else None,
+        "news_newest_at": news_newest.isoformat() if news_newest else None,
         "warnings": warnings,
     }

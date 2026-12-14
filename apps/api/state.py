@@ -115,7 +115,35 @@ class AppContainer:
     async def poll_news(self) -> int:
         if not self.settings.news_collection_enabled or self.settings.app_env == "test":
             return 0
-        return await poll_official_feeds(self.settings, self.news_archive)
+        added = await poll_official_feeds(self.settings, self.news_archive)
+        if added > 0 and self.db is not None:
+            from packages.db.models import NewsEventRow
+
+            with self.db.session() as s:
+                for ev_id, ev in list(self.news_archive._events.items()):
+                    if s.get(NewsEventRow, ev_id) is None:
+                        s.add(
+                            NewsEventRow(
+                                event_id=ev.event_id,
+                                category=ev.category.value,
+                                headline=ev.headline[:500],
+                                event_occurred_at=ev.event_occurred_at,
+                                first_report_at=ev.first_report_at,
+                                published_at=ev.published_at,
+                                updated_at=ev.updated_at,
+                                ingested_at=ev.ingested_at,
+                                regions=ev.regions,
+                                entities=ev.entities,
+                                commodities=ev.commodities,
+                                severity=ev.severity.value if ev.severity else None,
+                                confidence=ev.confidence,
+                                verification_status=ev.verification_status.value,
+                                source_grade=ev.source_grade.value if ev.source_grade else None,
+                                independent_source_count=ev.independent_source_count,
+                                official_confirmation=ev.official_confirmation,
+                            )
+                        )
+        return added
 
     async def run_research_cycle(self, symbol: str = "CRUDEOIL") -> dict:
         """Execute one end-to-end research -> agents -> orchestrator -> risk cycle."""

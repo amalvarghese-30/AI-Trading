@@ -49,6 +49,12 @@ services:
     environment:
       TRADING_MODE: PAPER
       LIVE_TRADING_ENABLED: "false"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+    cpus: 0.75
+    mem_limit: 896m
     depends_on:
       postgres:
         condition: service_healthy

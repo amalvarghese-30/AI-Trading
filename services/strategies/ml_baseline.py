@@ -142,12 +142,14 @@ def evaluate_walk_forward(X: np.ndarray, y: np.ndarray, *, min_train: int = 15, 
     if n <= min_train + 3:
         return None
     probs: list[float] = []
+    train_prev_probs: list[float] = []
     actuals: list[int] = []
     for idx in range(min_train, n, step):
         mdl = LogisticDirectionModel()
         mdl.fit(X[:idx], y[:idx])
         pred = mdl.predict_one(X[idx])
         probs.append(pred.prob_up)
+        train_prev_probs.append(float(np.mean(y[:idx])))
         actuals.append(int(y[idx]))
     if not probs:
         return None
@@ -158,6 +160,12 @@ def evaluate_walk_forward(X: np.ndarray, y: np.ndarray, *, min_train: int = 15, 
     fn = sum(1 for p, a in zip(preds_bin, actuals) if p == 0 and a == 1)
     total = len(probs)
     acc = (tp + tn) / total
+    z = 1.96
+    denom = 1.0 + (z * z) / total
+    center = (acc + (z * z) / (2.0 * total)) / denom
+    half = (z * math.sqrt((acc * (1.0 - acc) + (z * z) / (4.0 * total)) / total)) / denom
+    ci_low, ci_high = max(0.0, center - half), min(1.0, center + half)
+
     tpr = tp / max(tp + fn, 1)
     tnr = tn / max(tn + fp, 1)
     bal_acc = 0.5 * (tpr + tnr)
@@ -168,7 +176,8 @@ def evaluate_walk_forward(X: np.ndarray, y: np.ndarray, *, min_train: int = 15, 
     logloss = -sum(a * math.log(max(p, 1e-9)) + (1 - a) * math.log(max(1 - p, 1e-9)) for p, a in zip(probs, actuals)) / total
     base_rate = sum(actuals) / total
     maj_acc = max(base_rate, 1.0 - base_rate)
-    baseline_brier = sum((base_rate - a) ** 2 for a in actuals) / total
+    # Training-prevalence baseline Brier score (strictly out-of-sample, no test leakage)
+    baseline_brier = sum((tp_prev - a) ** 2 for tp_prev, a in zip(train_prev_probs, actuals)) / total
     # Simple Mann-Whitney U ROC-AUC
     pos = [p for p, a in zip(probs, actuals) if a == 1]
     neg = [p for p, a in zip(probs, actuals) if a == 0]
@@ -193,6 +202,7 @@ def evaluate_walk_forward(X: np.ndarray, y: np.ndarray, *, min_train: int = 15, 
         "model_version": "logreg-wf-v1",
         "samples": total,
         "accuracy": round(acc, 4),
+        "accuracy_ci_95": [round(ci_low, 4), round(ci_high, 4)],
         "balanced_accuracy": round(bal_acc, 4),
         "precision": round(prec, 4),
         "recall": round(rec, 4),
