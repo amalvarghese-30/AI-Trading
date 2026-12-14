@@ -339,6 +339,15 @@ export function App() {
                     <div className="text-[11px] mono" style={{ color: "var(--text-secondary)" }}>
                       Run: {decision?.scan?.run_id || "--"} · State: {decision?.scan?.execution_status || flowState} · Market: {decision?.scan?.market_snapshot_id || "--"} · News: {decision?.scan?.news_snapshot_id || "--"}
                     </div>
+                    {decision?.scan?.stage_statuses && (
+                      <div className="flex flex-wrap gap-1.5 mt-1">
+                        {Object.entries(decision.scan.stage_statuses).map(([k, v]: any) => (
+                          <span key={k} className="text-[10px] mono px-1.5 py-0.5 rounded border" style={{ borderColor: v?.status === "FAILED" ? "var(--down)" : "var(--border)", color: v?.status === "FAILED" ? "var(--down)" : "var(--text-secondary)" }}>
+                            {k}: {v?.status}{v?.error ? ` (${v.error})` : ""}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <button onClick={runAiFlow} disabled={loading} className="px-3 py-1 rounded text-xs font-semibold text-white" style={{ background: "var(--accent)" }}>
                     {loading ? "Running..." : "1-Click Run AI Flow"}

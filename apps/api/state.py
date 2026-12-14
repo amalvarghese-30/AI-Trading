@@ -50,11 +50,20 @@ class AppContainer:
     latest_features: FeatureVector | None = None
     latest_ml_calibration: dict | None = None
     latest_scan: dict | None = None
+    db: object | None = None
+    repo: object | None = None
     _prev_options_total_oi: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def create(cls, settings: Settings | None = None) -> AppContainer:
+        from packages.db.base import Database
+        from packages.db.repository import AuditRepository
+
         cfg = settings or get_settings()
+        db = Database(cfg)
+        if cfg.app_env == "test" or cfg.database_url.startswith("sqlite"):
+            db.create_all()
+        repo = AuditRepository(db)
         port = build_market_data_adapter(cfg)
         archive = NewsArchive()
         # Seed one verified public-domain fixture notice in fixture/synthetic mode only
@@ -70,6 +79,11 @@ class AppContainer:
             )
             archive.build_event_from_docs([doc], event_occurred_at=datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc))
 
+        broker = PaperBroker(cfg)
+        restored = repo.load_latest_state()
+        for o in reversed(restored.get("orders") or []):
+            broker._orders[o.client_order_id] = o
+
         return cls(
             settings=cfg,
             market_port=port,
@@ -80,8 +94,13 @@ class AppContainer:
             agent_manager=AgentRunManager(),
             orchestrator=ResearchOrchestrator(cfg),
             risk_engine=RiskEngine(cfg),
-            paper_broker=PaperBroker(cfg),
+            paper_broker=broker,
             result_ledger=ResultLedger(fees_configured=cfg.fees_configured),
+            latest_scan=restored.get("scan"),
+            latest_packet=restored.get("packet"),
+            latest_decision=restored.get("decision"),
+            db=db,
+            repo=repo,
         )
 
     async def poll_news(self) -> int:
@@ -107,6 +126,21 @@ class AppContainer:
         news_events = self.news_archive.retrieve_point_in_time(as_of=timeutil.now_utc(), limit=10, relevant_only=True)
         numeric_features = {k: float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None for k, v in fv.values.items()}
 
+        import logging
+
+        log = logging.getLogger(__name__)
+        stage_statuses: dict[str, dict[str, str | None]] = {
+            "market_feed": {"status": "SUCCESS", "error": None},
+            "options_chain": {"status": "PENDING", "error": None},
+            "ml_baseline": {"status": "PENDING", "error": None},
+            "monte_carlo": {"status": "PENDING", "error": None},
+            "historical_analogue": {"status": "PENDING", "error": None},
+            "news_intelligence": {"status": "SUCCESS" if news_events else "UNAVAILABLE", "error": None},
+            "agents": {"status": "PENDING", "error": None},
+            "llm_orchestrator": {"status": "PENDING", "error": None},
+            "risk_gate": {"status": "PENDING", "error": None},
+        }
+
         # Enrich with live Options PCR, OI fallback, News Sentiment, ML Direction & Calibration, Monte Carlo, Analogue
         try:
             chain = await self.market_port.options_chain(symbol)
@@ -117,11 +151,11 @@ class AppContainer:
                 prev_oi = self._prev_options_total_oi.get(symbol)
                 if prev_oi and prev_oi > 0:
                     numeric_features["oi_pct_change_5"] = round(((total_oi - prev_oi) / prev_oi) * 100.0, 4)
-                else:
-                    numeric_features["oi_pct_change_5"] = 0.0
                 self._prev_options_total_oi[symbol] = total_oi
-        except Exception:
-            pass
+            stage_statuses["options_chain"] = {"status": "SUCCESS" if chain.legs else "PARTIAL", "error": None if chain.legs else "empty_option_legs"}
+        except Exception as exc:
+            log.warning("Options chain enrichment failed for %s: %s", symbol, exc)
+            stage_statuses["options_chain"] = {"status": "FAILED", "error": f"{type(exc).__name__}: {exc}"}
 
         if news_events:
             bull_kws = ("attack", "strike", "houthi", "disruption", "outage", "sanction", "embargo", "opec cut", "production cut", "draw", "rebound", "rally", "shortage", "hormuz", "red sea", "blockade", "hurricane")
@@ -157,8 +191,10 @@ class AppContainer:
                     pred = mdl.predict_one(X[-1])
                     numeric_features["ml_prob_up"] = pred.prob_up
                 self.latest_ml_calibration = evaluate_walk_forward(X, y)
-            except Exception:
-                pass
+                stage_statuses["ml_baseline"] = {"status": "SUCCESS", "error": None}
+            except Exception as exc:
+                log.warning("ML baseline failed for %s: %s", symbol, exc)
+                stage_statuses["ml_baseline"] = {"status": "FAILED", "error": f"{type(exc).__name__}: {exc}"}
             try:
                 last_px = closed_bars[-1].close
                 sim = run_bootstrap_time_machine(
@@ -171,8 +207,10 @@ class AppContainer:
                 )
                 numeric_features["mc_target_first_rate"] = sim.target_first_rate
                 numeric_features["mc_stop_first_rate"] = sim.stop_first_rate
-            except Exception:
-                pass
+                stage_statuses["monte_carlo"] = {"status": "SUCCESS", "error": None}
+            except Exception as exc:
+                log.warning("Monte Carlo simulation failed for %s: %s", symbol, exc)
+                stage_statuses["monte_carlo"] = {"status": "FAILED", "error": f"{type(exc).__name__}: {exc}"}
             try:
                 # Simple nearest-return analogue over past windows
                 cur_r = (closed_bars[-1].close - closed_bars[-4].close) / closed_bars[-4].close
@@ -183,8 +221,13 @@ class AppContainer:
                         fwds.append((closed_bars[idx + 4].close - closed_bars[idx].close) / closed_bars[idx].close)
                 if fwds:
                     numeric_features["analogue_fwd_ret"] = sum(fwds) / len(fwds)
-            except Exception:
-                pass
+                stage_statuses["historical_analogue"] = {"status": "SUCCESS" if fwds else "UNAVAILABLE", "error": None if fwds else "no_matching_analogues"}
+            except Exception as exc:
+                log.warning("Historical analogue failed for %s: %s", symbol, exc)
+                stage_statuses["historical_analogue"] = {"status": "FAILED", "error": f"{type(exc).__name__}: {exc}"}
+        else:
+            for st_key in ("ml_baseline", "monte_carlo", "historical_analogue"):
+                stage_statuses[st_key] = {"status": "UNAVAILABLE", "error": f"insufficient_bars:{len(closed_bars)}"}
 
         ctx = AgentRunContext(
             as_of=quote.exchange_timestamp,
@@ -195,7 +238,7 @@ class AppContainer:
             lot_size=1,
             contract_size_barrels=contract.contract_size_barrels,
             tick_size=contract.tick_size_inr,
-            market_snapshot_id=quote.provenance.provider,
+            market_snapshot_id=market_snapshot_id,
             market_data_status=quote.data_status,
             features=numeric_features,
             market_regime=fv.regime.value,
@@ -204,13 +247,15 @@ class AppContainer:
         outputs, ensemble = self.agent_manager.run_all(ctx)
         self.latest_agent_outputs = outputs
         self.latest_ensemble = ensemble
+        stage_statuses["agents"] = {"status": "SUCCESS" if ensemble.abstained_count == 0 else "PARTIAL", "error": None}
 
         packet = build_decision_packet(
             instrument=symbol,
             canonical_symbol=contract.canonical_symbol,
             security_id=contract.security_id,
             expiry=contract.expiry_date.isoformat(),
-            market_snapshot_id=quote.provenance.provider,
+            market_snapshot_id=market_snapshot_id,
+            news_snapshot_id=news_snapshot_id,
             market_data_status=quote.data_status,
             market_regime=fv.regime.value,
             outputs=outputs,
@@ -301,6 +346,9 @@ class AppContainer:
                     )
                 ).model_dump(mode="json")
 
+        stage_statuses["llm_orchestrator"] = {"status": "SUCCESS" if orch.llm_status == "COMPLETED" else orch.llm_status, "error": orch.fallback_reason}
+        stage_statuses["risk_gate"] = {"status": "SUCCESS" if risk_dec else "UNAVAILABLE", "error": None if risk_dec else "not_evaluated_no_trade"}
+        result_id = new_id("res")
         completed_at = timeutil.now_utc()
         scan_meta = {
             "run_id": scan_id,
@@ -315,8 +363,20 @@ class AppContainer:
             "risk_evaluation_id": risk_dec.risk_decision_id if risk_dec else None,
             "risk_status": risk_status,
             "decision_id": decision.decision_id,
+            "result_id": result_id,
+            "stage_statuses": stage_statuses,
         }
         self.latest_scan = scan_meta
+
+        if self.repo is not None:
+            self.repo.save_scan(scan_meta, started_at=started_at, finished_at=completed_at)
+            self.repo.save_packet(packet)
+            self.repo.save_decision(decision, packet_id=packet.packet_id)
+            if risk_dec is not None:
+                self.repo.save_risk_decision(risk_dec)
+            if auto_order is not None:
+                from packages.schemas.execution import OrderRecord
+                self.repo.save_order(OrderRecord.model_validate(auto_order))
 
         return {
             "symbol": symbol,

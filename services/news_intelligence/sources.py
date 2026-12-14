@@ -231,6 +231,8 @@ async def poll_official_feeds(
                 if not is_dup:
                     archive.build_event_from_docs([doc], event_occurred_at=pub_dt)
                     added += 1
-        except Exception:
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning("News feed poll failed for %s: %s", src.slug, exc)
             continue
     return added

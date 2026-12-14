@@ -52,8 +52,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 try:
                     await container.poll_news()
                     await container.run_research_cycle(container.settings.default_instrument)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    import logging
+                    logging.getLogger(__name__).warning("Background auto-loop error: %s", exc)
                 await asyncio.sleep(60.0)
 
         if container.settings.app_env != "test" and container.settings.paper_auto_execute:
@@ -297,8 +298,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         ref_px = leg.ltp
                     bid_px = leg.bid or ref_px
                     ask_px = leg.ask or ref_px
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("Option leg lookup failed for %s: %s", body.instrument, exc)
         from packages.common.errors import ValidationFailure
         from packages.schemas.enums import RiskVerdict
         from packages.schemas.risk import RiskContext
@@ -358,6 +360,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             market_ask=ask_px,
             contract_multiplier=contract.contract_size_barrels,
         )
+        if container.repo is not None:
+            container.repo.save_risk_decision(r_dec)
+            container.repo.save_order(rec)
         return rec.model_dump(mode="json")
 
     # ------------------------------------------------------------------ results, models, ops, settings

@@ -335,3 +335,39 @@ def test_16_17_18_19_20_sizing_llm_timeout_kill_switch_and_traceability():
         client.post("/api/risk/kill-switch?enabled=true")
         blocked = client.post("/api/execution/paper-order", json={"instrument": "CRUDEOIL", "side": "BUY", "lots": 1})
         assert blocked.status_code == 422
+
+
+def test_21_lineage_cost_equivalence_and_db_restart_persistence(tmp_path):
+    db_url = f"sqlite+pysqlite:///{(tmp_path / 'persist.db').as_posix()}"
+    s = _test_settings(database_url=db_url)
+    app1 = create_app(s)
+    with TestClient(app1) as c1:
+        r = c1.post("/api/research/run?symbol=CRUDEOIL").json()
+        assert r["scan"]["market_snapshot_id"].startswith("msnap_")
+        assert r["scan"]["news_snapshot_id"].startswith("nsnap_")
+        assert r["scan"]["result_id"].startswith("res_")
+        lat = c1.get("/api/decisions/latest").json()
+        assert lat["packet"]["market_snapshot_id"] == r["scan"]["market_snapshot_id"]
+        assert lat["packet"]["news_snapshot_id"] == r["scan"]["news_snapshot_id"]
+        assert "stage_statuses" in r["scan"]
+
+        ord_res = c1.post("/api/execution/paper-order", json={"instrument": "CRUDEOIL", "side": "BUY", "lots": 1}).json()
+        oid = ord_res["client_order_id"]
+
+    # Simulate backend restart pointing to the same database
+    app2 = create_app(s)
+    with TestClient(app2) as c2:
+        lat2 = c2.get("/api/decisions/latest").json()
+        assert lat2["scan"]["run_id"] == r["scan"]["run_id"]
+        assert lat2["decision"]["decision_id"] == r["decision"]["decision_id"]
+        ex2 = c2.get("/api/execution/state").json()
+        assert any(o["client_order_id"] == oid for o in ex2["orders"])
+
+    # Cost equivalence: CRUDEOIL (100 BBL) & CRUDEOILM (10 BBL)
+    from services.research.backtester import _compute_fee
+    cm = default_mcx_cost_model()
+    for mult in (100.0, 10.0):
+        est = estimate_round_trip_cost_per_lot_inr(cm, 7100.0, mult, 1.0)
+        bt_fee = _compute_fee(BacktestConfig(run_label="x", strategy_id="x", costs=cm), 7100.0, 7100.0, mult)
+        slip_spread = (cm.slippage_ticks + cm.spread_ticks) * 1.0 * mult
+        assert round(bt_fee + slip_spread, 2) == est

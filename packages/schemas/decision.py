@@ -68,6 +68,7 @@ class DecisionPacket(StrictModel):
     expiry: str
     created_at: datetime = Field(default_factory=timeutil.now_utc)
     market_snapshot_id: str | None = None
+    news_snapshot_id: str | None = None
     market_data_status: DataStatus
     market_regime: str | None = None
     horizon: Horizon
