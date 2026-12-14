@@ -126,18 +126,25 @@ class AppContainer:
         if news_events:
             bull_kws = ("attack", "strike", "houthi", "disruption", "outage", "sanction", "embargo", "opec cut", "production cut", "draw", "rebound", "rally", "shortage", "hormuz", "red sea", "blockade", "hurricane")
             bear_kws = ("glut", "build", "surplus", "ceasefire", "truce", "output hike", "opec increase", "demand slump", "recession", "selloff", "fall", "drop")
-            scored = 0.0
-            counted = 0
-            for ev in news_events:
-                if ev.is_social_unverified:
-                    continue
-                txt = ev.headline.lower()
-                b = sum(1 for k in bull_kws if k in txt)
-                s = sum(1 for k in bear_kws if k in txt)
-                if b != s:
-                    scored += 1.0 if b > s else -1.0
-                    counted += 1
-            numeric_features["news_sentiment_score"] = round(scored / max(counted, 1), 3) if counted else 0.0
+            geo_cats = {"conflict", "shipping_chokepoint", "sanctions", "supply_disruption", "weather"}
+            fund_cats = {"opec_policy", "inventory", "refinery", "regulatory"}
+
+            def _score_subset(ev_list):
+                sc, cnt = 0.0, 0
+                for ev in ev_list:
+                    if ev.is_social_unverified:
+                        continue
+                    txt = ev.headline.lower()
+                    b = sum(1 for k in bull_kws if k in txt)
+                    s = sum(1 for k in bear_kws if k in txt)
+                    if b != s:
+                        sc += 1.0 if b > s else -1.0
+                        cnt += 1
+                return round(sc / max(cnt, 1), 3) if cnt else 0.0
+
+            numeric_features["news_sentiment_score"] = _score_subset(news_events)
+            numeric_features["geo_sentiment_score"] = _score_subset([e for e in news_events if e.category.value in geo_cats])
+            numeric_features["oil_fund_sentiment_score"] = _score_subset([e for e in news_events if e.category.value in fund_cats])
 
         closed_bars = [c for c in series.candles if c.closed]
         if len(closed_bars) >= 30:
@@ -222,10 +229,19 @@ class AppContainer:
         risk_status = "NOT_EVALUATED"
         auto_order = None
         if decision.decision in (DecisionAction.BUY, DecisionAction.SELL):
+            from services.research.backtester import default_mcx_cost_model, estimate_round_trip_cost_per_lot_inr
+
             ref_px = quote.data.ltp or 5840.0
             side = OrderSide.SELL if decision.decision.value == "SELL" else OrderSide.BUY
-            stop_px = (ref_px - 9.0) if side == OrderSide.BUY else (ref_px + 9.0)
-            target_px = (ref_px + 27.0) if side == OrderSide.BUY else (ref_px - 27.0)
+            est_cost = estimate_round_trip_cost_per_lot_inr(
+                default_mcx_cost_model(),
+                ref_px,
+                contract.contract_size_barrels,
+                contract.tick_size_inr,
+            )
+            stop_pts = 6.0 if contract.contract_size_barrels >= 100 else 10.0
+            stop_px = (ref_px - stop_pts) if side == OrderSide.BUY else (ref_px + stop_pts)
+            target_px = (ref_px + stop_pts * 3.0) if side == OrderSide.BUY else (ref_px - stop_pts * 3.0)
             r_ctx = RiskContext(
                 instrument=symbol,
                 canonical_symbol=contract.canonical_symbol,
@@ -244,12 +260,11 @@ class AppContainer:
                 proposed_target=target_px,
                 kill_switch_active=self.settings.kill_switch_enabled,
             )
-            # Estimated round-trip MCX cost + 1 tick slippage per lot (~95 INR)
             risk_dec = self.risk_engine.evaluate(
                 ctx=r_ctx,
                 contract=contract,
                 decision_id=decision.decision_id,
-                estimated_round_trip_cost_per_lot_inr=95.0,
+                estimated_round_trip_cost_per_lot_inr=est_cost,
             )
             risk_status = risk_dec.verdict.value
             self.latest_risk_decisions.insert(0, risk_dec)

@@ -23,7 +23,7 @@ from packages.schemas.research import BacktestConfig, CostModel
 from packages.schemas.risk import RiskContext
 from services.news_intelligence.pipeline import NewsArchive
 from services.orchestration.orchestrator import ResearchOrchestrator
-from services.research.backtester import default_mcx_cost_model, run_backtest
+from services.research.backtester import default_mcx_cost_model, estimate_round_trip_cost_per_lot_inr, run_backtest
 from services.risk_engine.engine import RiskEngine
 from services.trader_agents.consensus import AgentRunManager
 from services.trader_agents.personas import PersonaEvaluator
@@ -278,7 +278,8 @@ def test_16_17_18_19_20_sizing_llm_timeout_kill_switch_and_traceability():
     s = _test_settings()
     eng = RiskEngine(s)
     c = _dummy_contract()
-    # 9pt stop * 100 + 95 cost = 995 <= 1000 => 1 lot PASS
+    # 6pt stop * 100 + reconciled MCX cost (~385) = ~985 <= 1000 => 1 lot PASS
+    est_cost = estimate_round_trip_cost_per_lot_inr(default_mcx_cost_model(), 7100.0, 100.0, 1.0)
     d_pass = eng.evaluate(
         ctx=RiskContext(
             instrument="CRUDEOIL",
@@ -290,11 +291,11 @@ def test_16_17_18_19_20_sizing_llm_timeout_kill_switch_and_traceability():
             data_age_seconds=1.0,
             is_authentic_market_data=True,
             reference_price=7100.0,
-            proposed_stop=7091.0,
-            proposed_target=7127.0,
+            proposed_stop=7094.0,
+            proposed_target=7118.0,
         ),
         contract=c,
-        estimated_round_trip_cost_per_lot_inr=95.0,
+        estimated_round_trip_cost_per_lot_inr=est_cost,
     )
     assert d_pass.verdict == RiskVerdict.PASS
     assert d_pass.sizing.lots == 1

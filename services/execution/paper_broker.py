@@ -208,22 +208,29 @@ class PaperBroker(BrokerPort):
         return rec
 
     def _compute_fee(self, price: float, lots: int, multiplier: float) -> float:
-        if not self._settings.fees_configured:
-            return 0.0
+        from services.research.backtester import default_mcx_cost_model
+
         notional = price * lots * multiplier
+        if self._settings.fees_configured:
+            bps = sum(
+                v or 0.0
+                for v in (
+                    self._settings.fee_brokerage_bps,
+                    self._settings.fee_exchange_bps,
+                    self._settings.fee_gst_bps,
+                    self._settings.fee_stt_bps,
+                    self._settings.fee_stamp_duty_bps,
+                    self._settings.fee_sebi_turnover_bps,
+                )
+            )
+            fixed = self._settings.fee_brokerage_per_order_inr or 0.0
+            return fixed + notional * (bps / 10_000.0)
+        cm = default_mcx_cost_model()
         bps = sum(
             v or 0.0
-            for v in (
-                self._settings.fee_brokerage_bps,
-                self._settings.fee_exchange_bps,
-                self._settings.fee_gst_bps,
-                self._settings.fee_stt_bps,
-                self._settings.fee_stamp_duty_bps,
-                self._settings.fee_sebi_turnover_bps,
-            )
+            for v in (cm.brokerage_bps, cm.exchange_bps, cm.gst_bps, cm.stt_bps, cm.stamp_duty_bps, cm.sebi_turnover_bps)
         )
-        fixed = self._settings.fee_brokerage_per_order_inr or 0.0
-        return fixed + notional * (bps / 10_000.0)
+        return (cm.brokerage_per_order_inr or 0.0) + notional * (bps / 10_000.0)
 
     def _apply_fill_to_position(self, req: OrderRequest, lots: int, price: float, fee: float, multiplier: float) -> None:
         pos = self._positions.setdefault(

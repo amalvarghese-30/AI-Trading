@@ -35,17 +35,45 @@ def default_mcx_cost_model() -> CostModel:
         cost_schedule_version="mcx-crude-2026-v1",
         brokerage_per_order_inr=20.0,
         brokerage_bps=0.0,
-        exchange_bps=2.6,
-        gst_bps=0.47,
-        stt_bps=0.0,
-        stamp_duty_bps=0.0,
-        sebi_turnover_bps=0.1,
+        exchange_bps=0.26,
+        gst_bps=0.06,
+        stt_bps=0.50,
+        stamp_duty_bps=0.10,
+        sebi_turnover_bps=0.10,
         spread_ticks=1.0,
         slippage_ticks=1.0,
         latency_ms=250,
         partial_fill_enabled=True,
-        notes=["MCX Crude Oil cost schedule: ₹20/order brokerage + exchange 2.6bps + GST 18% on fees + SEBI 0.1bps + 1t spread + 1t slippage"],
+        notes=["MCX Crude Oil cost schedule (mcx-crude-2026-v1): ₹20/order brokerage + 0.26bps MCX exchange + 0.50bps CTT (sell 1bps) + 0.10bps stamp + 0.10bps SEBI + 18% GST + 1t spread + 1t slippage"],
     )
+
+
+def estimate_round_trip_cost_per_lot_inr(
+    costs: CostModel,
+    ref_price: float,
+    contract_multiplier: float,
+    tick_size_inr: float = 1.0,
+) -> float:
+    """Shared deterministic round-trip fee + slippage estimate per lot (INR)."""
+
+    if not costs.configured:
+        return 0.0
+    turnover = 2.0 * ref_price * contract_multiplier
+    bps = sum(
+        v or 0.0
+        for v in (
+            costs.brokerage_bps,
+            costs.exchange_bps,
+            costs.gst_bps,
+            costs.stt_bps,
+            costs.stamp_duty_bps,
+            costs.sebi_turnover_bps,
+        )
+    )
+    fixed = (costs.brokerage_per_order_inr or 0.0) * 2.0
+    fees = fixed + turnover * (bps / 10_000.0)
+    slippage_and_spread = (costs.slippage_ticks + costs.spread_ticks) * tick_size_inr * contract_multiplier
+    return round(fees + slippage_and_spread, 2)
 
 
 def _round_tick(price: float, tick_size: float) -> float:

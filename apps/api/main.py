@@ -302,9 +302,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from packages.common.errors import ValidationFailure
         from packages.schemas.enums import RiskVerdict
         from packages.schemas.risk import RiskContext
+        from services.research.backtester import default_mcx_cost_model, estimate_round_trip_cost_per_lot_inr
 
-        stop_px = (ref_px - 9.0) if body.side == OrderSide.BUY else (ref_px + 9.0)
-        target_px = (ref_px + 27.0) if body.side == OrderSide.BUY else (ref_px - 27.0)
+        est_cost = estimate_round_trip_cost_per_lot_inr(
+            default_mcx_cost_model(),
+            ref_px or 5840.0,
+            contract.contract_size_barrels,
+            contract.tick_size_inr,
+        )
+        stop_pts = 6.0 if contract.contract_size_barrels >= 100 else 10.0
+        stop_px = (ref_px - stop_pts) if body.side == OrderSide.BUY else (ref_px + stop_pts)
+        target_px = (ref_px + stop_pts * 3.0) if body.side == OrderSide.BUY else (ref_px - stop_pts * 3.0)
         r_ctx = RiskContext(
             instrument=body.instrument,
             canonical_symbol=canon,
@@ -322,7 +330,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             proposed_target=target_px,
             kill_switch_active=container.settings.kill_switch_enabled,
         )
-        r_dec = container.risk_engine.evaluate(ctx=r_ctx, contract=contract, estimated_round_trip_cost_per_lot_inr=95.0)
+        r_dec = container.risk_engine.evaluate(ctx=r_ctx, contract=contract, estimated_round_trip_cost_per_lot_inr=est_cost)
         container.latest_risk_decisions.insert(0, r_dec)
         container.latest_risk_decisions = container.latest_risk_decisions[:100]
         if r_dec.verdict == RiskVerdict.BLOCK and (container.settings.app_env != "test" or "kill_switch" in r_dec.failed_rules):

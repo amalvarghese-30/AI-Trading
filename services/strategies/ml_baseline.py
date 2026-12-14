@@ -188,7 +188,7 @@ def evaluate_walk_forward(X: np.ndarray, y: np.ndarray, *, min_train: int = 15, 
                 "mean_pred": round(sum(p for p, _ in in_bin) / len(in_bin), 4),
                 "empirical_rate": round(sum(a for _, a in in_bin) / len(in_bin), 4),
             })
-    has_edge = (acc > maj_acc + 0.01) or (brier < baseline_brier - 0.005)
+    has_edge = (acc > maj_acc + 0.02) and (brier < baseline_brier - 0.005) and ((roc_auc or 0.0) > 0.52)
     return {
         "model_version": "logreg-wf-v1",
         "samples": total,

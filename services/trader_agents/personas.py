@@ -220,15 +220,23 @@ def _eval_macro_fx(ctx: AgentRunContext):
     return Direction.NEUTRAL, 0.05, f"Monitoring {len(ctx.news_event_ids)} macro/energy event(s)", []
 
 
-def _eval_news_catalyst(ctx: AgentRunContext):
+def _eval_news_catalyst(ctx: AgentRunContext, feature_key: str = "news_sentiment_score"):
     if not ctx.news_event_ids:
         return Direction.NEUTRAL, 0.0, "No verified news catalysts in window", []
-    sent = ctx.feature("news_sentiment_score")
+    sent = ctx.feature(feature_key)
     if sent is not None and sent >= 0.25:
-        return Direction.BULLISH, round(min(sent, 0.8), 3), f"Bullish oil/supply news sentiment ({sent:+.2f} across {len(ctx.news_event_ids)} events)", ["news reversal"]
+        return Direction.BULLISH, round(min(sent, 0.8), 3), f"Bullish {feature_key} ({sent:+.2f} across {len(ctx.news_event_ids)} events)", ["news reversal"]
     if sent is not None and sent <= -0.25:
-        return Direction.BEARISH, round(max(sent, -0.8), 3), f"Bearish oil/macro news sentiment ({sent:+.2f} across {len(ctx.news_event_ids)} events)", ["news reversal"]
-    return Direction.NEUTRAL, 0.1, f"{len(ctx.news_event_ids)} verified news events balanced/neutral", []
+        return Direction.BEARISH, round(max(sent, -0.8), 3), f"Bearish {feature_key} ({sent:+.2f} across {len(ctx.news_event_ids)} events)", ["news reversal"]
+    return Direction.NEUTRAL, 0.0, f"{feature_key} neutral/no category catalyst", []
+
+
+def _eval_geo_supply(ctx: AgentRunContext):
+    return _eval_news_catalyst(ctx, "geo_sentiment_score")
+
+
+def _eval_oil_fundamentals(ctx: AgentRunContext):
+    return _eval_news_catalyst(ctx, "oil_fund_sentiment_score")
 
 
 def _eval_risk_off_veto(ctx: AgentRunContext):
@@ -261,8 +269,8 @@ def build_twenty_personas() -> list[PersonaEvaluator]:
         ("ag_14", "historical_analogue", "Historical Analogue Analyst", Horizon.SESSION, [], _eval_historical_analogue, False),
         ("ag_15", "monte_carlo_scenario", "Monte Carlo/Scenario Analyst", Horizon.INTRADAY_60M, [], _eval_monte_carlo, False),
         ("ag_16", "news_catalyst", "News Catalyst Analyst", Horizon.INTRADAY_30M, [], _eval_news_catalyst, False),
-        ("ag_17", "geopolitical_supply", "Geopolitical/Supply-Risk Analyst", Horizon.SESSION, [], _eval_news_catalyst, False),
-        ("ag_18", "oil_fundamentals", "Oil Fundamentals/Inventory Analyst", Horizon.MULTI_SESSION, [], _eval_news_catalyst, False),
+        ("ag_17", "geopolitical_supply", "Geopolitical/Supply-Risk Analyst", Horizon.SESSION, [], _eval_geo_supply, False),
+        ("ag_18", "oil_fundamentals", "Oil Fundamentals/Inventory Analyst", Horizon.MULTI_SESSION, [], _eval_oil_fundamentals, False),
         ("ag_19", "macro_fx", "Macro/FX Analyst", Horizon.SESSION, [], _eval_macro_fx, False),
         ("ag_20", "risk_off_veto", "Risk-Off / NO-TRADE Veto Analyst", Horizon.INTRADAY_5M, [], _eval_risk_off_veto, True),
     ]
