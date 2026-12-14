@@ -1,4 +1,4 @@
-"""Resumable historical MCX candle backfill & coverage service."""
+"""Resumable, contract-aware historical MCX candle backfill & readiness service."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from packages.common.ids import new_id
 from packages.db.base import Database
 from packages.db.models import DataCollectionJobRow, MarketCandle
 from packages.integrations.mcx.ports import MarketDataPort
-from packages.schemas.enums import DataMode, Timeframe
+from packages.schemas.enums import DataMode
 from packages.schemas.market import Candle
 from services.market_data.contract_resolver import ContractResolver
 
@@ -48,6 +48,16 @@ class HistoricalBackfillService:
         self._db = db
         self._market = market_port
         self._resolver = resolver
+        self._cancelled_jobs: set[str] = set()
+
+    def cancel_job(self, job_id: str) -> dict:
+        self._cancelled_jobs.add(job_id)
+        with self._db.session() as s:
+            jr = s.get(DataCollectionJobRow, job_id)
+            if jr and jr.status in ("QUEUED", "RUNNING"):
+                jr.status = "CANCELLED"
+                jr.completed_at = timeutil.now_utc()
+            return self._job_to_dict(jr) if jr else {"job_id": job_id, "status": "NOT_FOUND"}
 
     async def run_backfill(
         self,
@@ -67,13 +77,25 @@ class HistoricalBackfillService:
 
         jid = job_id or new_id("job")
         cursor = end_dt
+        tot_recv = tot_ins = tot_dup = tot_inv = tot_miss = 0
+        actual_min: datetime | None = None
+        actual_max: datetime | None = None
+
         if job_id:
             with self._db.session() as s:
                 existing = s.get(DataCollectionJobRow, job_id)
-                if existing and existing.cursor_end:
-                    cursor = existing.cursor_end
+                if existing:
+                    if existing.cursor_end:
+                        cursor = existing.cursor_end
                     start_dt = existing.requested_start
                     end_dt = existing.requested_end
+                    tot_recv = existing.records_received
+                    tot_ins = existing.records_inserted
+                    tot_dup = existing.duplicates_detected
+                    tot_inv = existing.invalid_records
+                    tot_miss = existing.missing_intervals
+                    actual_min = existing.actual_start
+                    actual_max = existing.actual_end
 
         with self._db.session() as s:
             row = s.get(DataCollectionJobRow, jid)
@@ -97,37 +119,50 @@ class HistoricalBackfillService:
 
         win_days = _WINDOW_DAYS.get(timeframe, 14)
         tf_sec = _TF_SECONDS.get(timeframe, 900)
-        tot_recv = tot_ins = tot_dup = tot_inv = tot_miss = 0
-        actual_min: datetime | None = None
-        actual_max: datetime | None = None
+        empty_streak = 0
+        limitation_reason: str | None = None
 
         try:
             while cursor > start_dt:
+                if jid in self._cancelled_jobs:
+                    return self.cancel_job(jid)
                 win_start = max(start_dt, cursor - timedelta(days=win_days))
                 series = await self._market.history_candles(
                     instrument,
                     timeframe,
                     start=win_start,
                     end=cursor,
-                    limit=500,
+                    limit=5000,
                     use_cache=False,
                 )
                 recv = len(series.candles)
                 tot_recv += recv
                 valid: list[Candle] = []
+                future_cutoff = timeutil.now_utc() + timedelta(seconds=60)
                 for c in series.candles:
-                    if not c.closed or c.open <= 0 or c.close <= 0 or c.high < c.low or c.low <= 0:
+                    if (
+                        not c.closed
+                        or c.open <= 0
+                        or c.close <= 0
+                        or c.low <= 0
+                        or c.high < max(c.open, c.close, c.low)
+                        or c.low > min(c.open, c.close, c.high)
+                        or (c.volume is not None and c.volume < 0)
+                        or c.timestamp > future_cutoff
+                    ):
                         tot_inv += 1
                         continue
                     valid.append(c)
 
                 valid.sort(key=lambda x: x.time_ms)
-                if valid:
+                if not valid:
+                    empty_streak += 1
+                else:
+                    empty_streak = 0
                     actual_min = min(actual_min, valid[0].timestamp) if actual_min else valid[0].timestamp
                     actual_max = max(actual_max, valid[-1].timestamp) if actual_max else valid[-1].timestamp
                     for k in range(1, len(valid)):
                         gap = (valid[k].timestamp - valid[k - 1].timestamp).total_seconds()
-                        # Count intraday gaps (> 1.5 * tf and < 10h overnight/weekend break)
                         if tf_sec * 1.5 < gap < 36_000:
                             tot_miss += max(1, int(round(gap / tf_sec)) - 1)
 
@@ -158,13 +193,25 @@ class HistoricalBackfillService:
                         if actual_max:
                             jr.actual_end = actual_max
 
+                if empty_streak >= 3:
+                    limitation_reason = f"provider_retention_boundary:3_consecutive_empty_windows_before_{cursor.isoformat()}"
+                    break
+
                 if cursor > start_dt and rate_limit_delay > 0:
                     await asyncio.sleep(rate_limit_delay)
+
+            req_span = (end_dt - start_dt).total_seconds()
+            is_partial = bool(limitation_reason) or (
+                actual_min is not None and (actual_min - start_dt).total_seconds() > max(48 * 3600, req_span * 0.25)
+            )
+            if is_partial and not limitation_reason:
+                limitation_reason = f"partial_coverage:actual_start={actual_min.isoformat() if actual_min else None}_vs_requested={start_dt.isoformat()}"
 
             with self._db.session() as s:
                 jr = s.get(DataCollectionJobRow, jid)
                 if jr:
-                    jr.status = "COMPLETED"
+                    jr.status = "PARTIAL" if is_partial else "COMPLETED"
+                    jr.error = limitation_reason
                     jr.completed_at = timeutil.now_utc()
                     return self._job_to_dict(jr)
         except Exception as exc:
@@ -277,17 +324,30 @@ class HistoricalBackfillService:
                     func.max(MarketCandle.open_time),
                 ).group_by(MarketCandle.symbol, MarketCandle.timeframe)
             ).all()
-        return [
-            {
-                "instrument": r[0],
-                "timeframe": r[1],
-                "candle_count": int(r[2]),
-                "actual_start": r[3].isoformat() if r[3] else None,
-                "actual_end": r[4].isoformat() if r[4] else None,
-                "target_2000_met": bool(r[1] == "15m" and int(r[2]) >= 2000),
-            }
-            for r in rows
-        ]
+        out = []
+        for r in rows:
+            cnt = int(r[2])
+            s_dt, e_dt = r[3], r[4]
+            span_days = round((e_dt - s_dt).total_seconds() / 86400.0, 1) if (s_dt and e_dt) else 0.0
+            if cnt >= 2000 and span_days >= 30.0:
+                tier = "WALK_FORWARD_RESEARCH"
+            elif cnt >= 500:
+                tier = "INITIAL_EXPLORATION"
+            else:
+                tier = "DATA_ACCUMULATING"
+            out.append(
+                {
+                    "instrument": r[0],
+                    "timeframe": r[1],
+                    "candle_count": cnt,
+                    "actual_start": s_dt.isoformat() if s_dt else None,
+                    "actual_end": e_dt.isoformat() if e_dt else None,
+                    "calendar_span_days": span_days,
+                    "readiness_tier": tier,
+                    "target_2000_met": bool(r[1] == "15m" and cnt >= 2000),
+                }
+            )
+        return out
 
     @staticmethod
     def _job_to_dict(r: DataCollectionJobRow) -> dict:

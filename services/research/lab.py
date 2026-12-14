@@ -422,3 +422,95 @@ def compute_news_market_reaction(db: Database | None, event: NewsEvent, candles:
             with db.session() as s:
                 s.add(NewsMarketReactionRow(**rec))
     return out
+
+
+class OptionsSnapshotCollector:
+    """Session-aware, duplicate-guarded prospective MCX options snapshot collector."""
+
+    def __init__(self, db: Database, market_port, *, enabled: bool = False, interval_seconds: int = 300) -> None:
+        self._db = db
+        self._market = market_port
+        self._enabled = enabled
+        self._interval_seconds = interval_seconds
+        self._captured_count = 0
+        self._last_captured_at: str | None = None
+        self._last_error: str | None = None
+        self._seen_buckets: set[str] = set()
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def start(self) -> None:
+        self._enabled = True
+        self._last_error = None
+
+    def stop(self) -> None:
+        self._enabled = False
+
+    def status(self) -> dict:
+        return {
+            "enabled": self._enabled,
+            "interval_seconds": self._interval_seconds,
+            "captured_count": self._captured_count,
+            "last_captured_at": self._last_captured_at,
+            "last_error": self._last_error,
+        }
+
+    async def collect_once(self, root: str = "CRUDEOIL", *, force: bool = False) -> dict | None:
+        if not self._enabled and not force:
+            return None
+        now = timeutil.now_utc()
+        ist = timeutil.to_ist(now)
+        # MCX session: Mon-Fri 09:00-23:55 IST
+        if not force and (ist.weekday() >= 5 or ist.hour < 9):
+            return {"status": "SKIPPED_SESSION_CLOSED"}
+        bucket = f"{root.upper()}:{now.strftime('%Y-%m-%dT%H:%M')}"
+        if not force and bucket in self._seen_buckets:
+            return {"status": "DUPLICATE_SKIPPED"}
+        try:
+            ch = await self._market.options_chain(root)
+            sid = save_options_snapshot(self._db, ch)
+            self._seen_buckets.add(bucket)
+            self._captured_count += 1
+            self._last_captured_at = now.isoformat()
+            self._last_error = None
+            return {"snapshot_id": sid, "root": ch.root.value, "legs": len(ch.legs), "data_status": ch.data_status.value}
+        except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            return {"status": "FAILED", "error": self._last_error}
+
+
+def build_daily_data_quality_report(
+    db: Database,
+    backfill,
+    recorder,
+    options_collector: OptionsSnapshotCollector,
+    news_archive,
+) -> dict:
+    """Compile daily data-quality grade, coverage, and unresolved warnings."""
+
+    cov = backfill.get_coverage()
+    rec = recorder.status()
+    opt = options_collector.status()
+    with db.session() as s:
+        opt_total = s.execute(select(OptionsChainSnapshotRow)).scalars().all()
+    news_count = len(getattr(news_archive, "_events", {}))
+    warnings: list[str] = []
+    if not any(c.get("target_2000_met") for c in cov):
+        warnings.append("15m CRUDEOIL history below initial 2,000-bar research milestone.")
+    if rec.get("paused_reason"):
+        warnings.append(f"TickRecorder paused: {rec['paused_reason']}")
+    if opt.get("last_error"):
+        warnings.append(f"OptionsCollector error: {opt['last_error']}")
+
+    grade = "VERIFIED" if (cov and not warnings) else ("PARTIAL" if cov else "UNAVAILABLE")
+    return {
+        "generated_at": timeutil.now_utc().isoformat(),
+        "quality_grade": grade,
+        "candle_coverage": cov,
+        "tick_recorder": rec,
+        "options_collector": {**opt, "total_snapshots_stored": len(opt_total)},
+        "news_events_archived": news_count,
+        "warnings": warnings,
+    }

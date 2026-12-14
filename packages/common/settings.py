@@ -79,8 +79,13 @@ class Settings(BaseSettings):
 
     # -------------------------------------------------------------- capture
     tick_recorder_enabled: bool = False
-    tick_recorder_max_file_mb: int = 256
+    tick_recorder_max_disk_mb: int = Field(default=512, ge=10, le=10_240)
+    tick_recorder_max_file_mb: int = Field(default=64, ge=1, le=1024)
+    tick_recorder_disk_reserve_mb: int = Field(default=2048, ge=256, le=50_000)
+    tick_recorder_queue_size: int = Field(default=1000, ge=50, le=50_000)
     tick_recorder_rotate_seconds: int = 900
+    options_collector_enabled: bool = False
+    options_collector_interval_seconds: int = Field(default=300, ge=60, le=3600)
 
     # ------------------------------------------------------------ news/LLM
     news_collection_enabled: bool = True

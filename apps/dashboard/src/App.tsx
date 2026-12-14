@@ -36,6 +36,8 @@ export function App() {
   const [histCoverage, setHistCoverage] = useState<any>(null);
   const [histJobs, setHistJobs] = useState<any>(null);
   const [recStatus, setRecStatus] = useState<any>(null);
+  const [optColStatus, setOptColStatus] = useState<any>(null);
+  const [dailyReport, setDailyReport] = useState<any>(null);
   const [attrOut, setAttrOut] = useState<any>(null);
   const [stratCmp, setStratCmp] = useState<any>(null);
   const [mlEval, setMlEval] = useState<any>(null);
@@ -833,10 +835,18 @@ export function App() {
                   onClick={async () => {
                     setLoading(true);
                     try {
-                      const [cv, jb, rc] = await Promise.all([apiGet("/api/history/coverage"), apiGet("/api/history/jobs"), apiGet("/api/recorder/status")]);
+                      const [cv, jb, rc, oc, dr] = await Promise.all([
+                        apiGet("/api/history/coverage"),
+                        apiGet("/api/history/jobs"),
+                        apiGet("/api/recorder/status"),
+                        apiGet("/api/options/collector/status"),
+                        apiGet("/api/research/daily-report"),
+                      ]);
                       setHistCoverage(cv);
                       setHistJobs(jb);
                       setRecStatus(rc);
+                      setOptColStatus(oc);
+                      setDailyReport(dr);
                     } finally { setLoading(false); }
                   }}
                   className="px-3 py-1.5 rounded text-xs font-bold border"
@@ -848,10 +858,15 @@ export function App() {
                   onClick={async () => {
                     setLoading(true);
                     try {
-                      await apiPost(`/api/history/backfill?instrument=${symbol}&timeframe=15m&days_back=45`);
-                      const [cv, jb] = await Promise.all([apiGet("/api/history/coverage"), apiGet("/api/history/jobs")]);
+                      await apiPost(`/api/history/backfill?instrument=${symbol}&timeframe=15m&days_back=90`);
+                      const [cv, jb, dr] = await Promise.all([
+                        apiGet("/api/history/coverage"),
+                        apiGet("/api/history/jobs"),
+                        apiGet("/api/research/daily-report"),
+                      ]);
                       setHistCoverage(cv);
                       setHistJobs(jb);
+                      setDailyReport(dr);
                       setNotice(`Backfill completed for ${symbol} 15m`);
                     } catch (e: any) { setError(e?.message || "Backfill failed"); }
                     finally { setLoading(false); }
@@ -859,7 +874,7 @@ export function App() {
                   className="px-3 py-1.5 rounded text-xs font-bold text-white"
                   style={{ background: "var(--accent)" }}
                 >
-                  Backfill 45d (15m)
+                  Backfill 90d (15m)
                 </button>
                 <button
                   onClick={async () => {
@@ -886,29 +901,72 @@ export function App() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs mono">
               <div className="rounded-lg border p-4 space-y-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
-                <div className="font-bold">PAGE A: HISTORICAL DATA COVERAGE</div>
+                <div className="font-bold">PAGE A: HISTORICAL DATA COVERAGE (IST / Asia/Kolkata)</div>
                 {(histCoverage?.coverage || []).length === 0 ? (
-                  <div style={{ color: "var(--text-secondary)" }}>Click "Refresh Coverage" or "Backfill 45d (15m)" to inspect stored candles.</div>
+                  <div style={{ color: "var(--text-secondary)" }}>Click "Refresh Coverage" or "Backfill 90d (15m)" to inspect stored candles.</div>
                 ) : (
                   <div className="space-y-1">
                     {histCoverage.coverage.map((c: any, idx: number) => (
-                      <div key={idx} className="flex justify-between border-b py-1" style={{ borderColor: "var(--border)" }}>
-                        <span>{c.instrument} {c.timeframe} ({c.candle_count} bars)</span>
-                        <StatusBadge status={c.target_2000_met ? "PASS" : "INSUFFICIENT"} />
+                      <div key={idx} className="border-b py-1 space-y-0.5" style={{ borderColor: "var(--border)" }}>
+                        <div className="flex justify-between">
+                          <span>{c.instrument} {c.timeframe} ({c.candle_count} bars · {c.calendar_span_days ?? 0}d)</span>
+                          <StatusBadge status={c.readiness_tier || (c.target_2000_met ? "PASS" : "INSUFFICIENT")} />
+                        </div>
+                        <div style={{ color: "var(--text-secondary)" }}>
+                          {c.actual_start ? new Date(c.actual_start).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "--"} → {c.actual_end ? new Date(c.actual_end).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "--"}
+                        </div>
                       </div>
                     ))}
                   </div>
                 )}
               </div>
               <div className="rounded-lg border p-4 space-y-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
-                <div className="font-bold">PAGE B: LIVE TICK RECORDER</div>
+                <div className="flex items-center justify-between">
+                  <span className="font-bold">PAGE B: LIVE TICK &amp; OPTIONS COLLECTORS</span>
+                  <div className="flex gap-1">
+                    <button
+                      onClick={async () => {
+                        const rc = await apiPost(recStatus?.enabled ? "/api/recorder/stop" : "/api/recorder/start");
+                        setRecStatus(rc);
+                      }}
+                      className="px-2 py-0.5 rounded border"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      {recStatus?.enabled ? "Stop Ticks" : "Start Ticks"}
+                    </button>
+                    <button
+                      onClick={async () => {
+                        const oc = await apiPost(optColStatus?.enabled ? "/api/options/collector/stop" : "/api/options/collector/start");
+                        setOptColStatus(oc);
+                      }}
+                      className="px-2 py-0.5 rounded border"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      {optColStatus?.enabled ? "Stop Opts" : "Start Opts"}
+                    </button>
+                  </div>
+                </div>
                 {recStatus ? (
                   <div className="space-y-1">
-                    <div>Enabled: {String(recStatus.enabled)} · Recorded: {recStatus.recorded_count} · Files: {recStatus.files_count}</div>
-                    <div style={{ color: "var(--text-secondary)" }}>Disk: {recStatus.disk_bytes} bytes · Disconnects: {recStatus.disconnect_count}</div>
+                    <div>Ticks: {String(recStatus.enabled)} · Recorded: {recStatus.recorded_count} · Dropped: {recStatus.dropped_count ?? 0} · Files: {recStatus.files_count}</div>
+                    <div style={{ color: "var(--text-secondary)" }}>Disk: {recStatus.disk_bytes}B / {recStatus.max_disk_mb ?? 512}MB · Free Disk: {recStatus.available_disk_mb ?? "--"}MB {recStatus.paused_reason ? `(${recStatus.paused_reason})` : ""}</div>
+                    {optColStatus && (
+                      <div style={{ color: "var(--text-secondary)" }}>Options Snapshots: {String(optColStatus.enabled)} · Captured: {optColStatus.captured_count ?? 0} · Interval: {optColStatus.interval_seconds}s</div>
+                    )}
                   </div>
                 ) : (
-                  <div style={{ color: "var(--text-secondary)" }}>Click "Refresh Coverage" to view recorder status.</div>
+                  <div style={{ color: "var(--text-secondary)" }}>Click "Refresh Coverage" to view recorder &amp; options collector status.</div>
+                )}
+                {dailyReport && (
+                  <div className="pt-2 border-t" style={{ borderColor: "var(--border)" }}>
+                    <div className="flex justify-between">
+                      <span>Daily Data Quality Grade</span>
+                      <StatusBadge status={dailyReport.quality_grade || "UNAVAILABLE"} />
+                    </div>
+                    {(dailyReport.warnings || []).length > 0 && (
+                      <div style={{ color: "var(--warn)" }}>{dailyReport.warnings.join(" | ")}</div>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

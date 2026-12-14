@@ -53,6 +53,7 @@ class AppContainer:
     db: object | None = None
     repo: object | None = None
     backfill_service: object | None = None
+    options_collector: object | None = None
     _prev_options_total_oi: dict[str, float] = field(default_factory=dict)
 
     @classmethod
@@ -60,6 +61,7 @@ class AppContainer:
         from packages.db.base import Database
         from packages.db.repository import AuditRepository
         from services.market_data.backfill import HistoricalBackfillService
+        from services.research.lab import OptionsSnapshotCollector
 
         cfg = settings or get_settings()
         db = Database(cfg)
@@ -69,6 +71,7 @@ class AppContainer:
         port = build_market_data_adapter(cfg)
         resolver = ContractResolver(port)
         backfill = HistoricalBackfillService(db, port, resolver)
+        opt_col = OptionsSnapshotCollector(db, port, enabled=cfg.options_collector_enabled, interval_seconds=cfg.options_collector_interval_seconds)
         archive = NewsArchive()
         # Seed one verified public-domain fixture notice in fixture/synthetic mode only
         if cfg.market_data_mode in ("fixture", "synthetic"):
@@ -106,6 +109,7 @@ class AppContainer:
             db=db,
             repo=repo,
             backfill_service=backfill,
+            options_collector=opt_col,
         )
 
     async def poll_news(self) -> int:

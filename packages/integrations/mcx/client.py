@@ -496,10 +496,12 @@ class McxClient(MarketDataPort):
         tf = coerce_timeframe(timeframe)
         params: dict[str, Any] = {"timeframe": tf.value, "limit": limit}
         if start:
-            params["start"] = start.isoformat() if isinstance(start, datetime) else start
+            params["from"] = start.isoformat() if isinstance(start, datetime) else start
         if end:
-            params["end"] = end.isoformat() if isinstance(end, datetime) else end
-        cache_key = f"candles:{symbol.upper()}:{tf.value}:{limit}:{params.get('start','')}:{params.get('end','')}"
+            params["to"] = end.isoformat() if isinstance(end, datetime) else end
+        if not use_cache:
+            params["useCache"] = "false"
+        cache_key = f"candles:{symbol.upper()}:{tf.value}:{limit}:{params.get('from','')}:{params.get('to','')}"
         if use_cache:
             cached = self._cache_get(cache_key, 15.0)
             if cached is not None:

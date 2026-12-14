@@ -52,6 +52,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 try:
                     await container.poll_news()
                     await container.run_research_cycle(container.settings.default_instrument)
+                    if container.options_collector.enabled:
+                        await container.options_collector.collect_once(container.settings.default_instrument)
                 except Exception as exc:
                     import logging
                     logging.getLogger(__name__).warning("Background auto-loop error: %s", exc)
@@ -489,6 +491,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ch = await container.market_port.options_chain(root)
         sid = save_options_snapshot(container.db, ch)
         return {"snapshot_id": sid, "root": ch.root.value, "expiry": ch.expiry.isoformat(), "legs": len(ch.legs)}
+
+    @app.get("/api/history/providers/capabilities")
+    async def history_provider_capabilities(_u=Depends(get_current_user)):
+        avail = await container.market_port.history_available(container.settings.default_instrument)
+        return {
+            "provider": container.market_port.readonly_provider_name,
+            "query_params": ["from", "to", "timeframe", "limit", "useCache"],
+            "intraday_max_lookback_years": avail.intraday_max_lookback_years,
+            "daily_lookback": avail.daily_lookback,
+            "historical_trades_supported": avail.historical_trades_supported,
+            "options_historical_backfill_supported": False,
+        }
+
+    @app.post("/api/history/jobs/{job_id}/cancel")
+    async def history_backfill_cancel(job_id: str, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        return container.backfill_service.cancel_job(job_id)
+
+    @app.get("/api/options/collector/status")
+    async def options_collector_status(_u=Depends(get_current_user)):
+        return container.options_collector.status()
+
+    @app.post("/api/options/collector/start")
+    async def options_collector_start(_u=Depends(require_role(Role.OWNER))):
+        container.options_collector.start()
+        return container.options_collector.status()
+
+    @app.post("/api/options/collector/stop")
+    async def options_collector_stop(_u=Depends(require_role(Role.OWNER))):
+        container.options_collector.stop()
+        return container.options_collector.status()
+
+    @app.get("/api/news/sources/health")
+    async def news_sources_health(_u=Depends(get_current_user)):
+        from services.news_intelligence.sources import list_configured_sources
+
+        return {"sources": [s.model_dump(mode="json") for s in list_configured_sources(container.settings)]}
+
+    @app.get("/api/research/readiness")
+    async def research_readiness(_u=Depends(get_current_user)):
+        return {"coverage": container.backfill_service.get_coverage()}
+
+    @app.get("/api/research/daily-report")
+    async def research_daily_report(_u=Depends(get_current_user)):
+        from services.research.lab import build_daily_data_quality_report
+
+        return build_daily_data_quality_report(
+            container.db,
+            container.backfill_service,
+            container.tick_recorder,
+            container.options_collector,
+            container.news_archive,
+        )
 
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket):
