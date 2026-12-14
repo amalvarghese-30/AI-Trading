@@ -1474,3 +1474,30 @@ class TickRecordingSessionRow(Base):
     files_count: Mapped[int] = mapped_column(Integer, default=0)
     last_tick_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     checksum_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class ShadowDecisionRow(Base):
+    """Gate 6: Immutable shadow observation decision & point-in-time outcome ledger."""
+
+    __tablename__ = "shadow_decisions"
+    __table_args__ = (Index("ix_shd_inst_status", "instrument", "status", "created_at"),)
+
+    decision_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    instrument: Mapped[str] = mapped_column(SHORT, nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    dataset_version: Mapped[str | None] = mapped_column(ID, nullable=True)
+    regime: Mapped[str] = mapped_column(SHORT, nullable=False)
+    regime_version: Mapped[str] = mapped_column(SHORT, nullable=False)
+    direction: Mapped[str] = mapped_column(String(16), nullable=False)
+    entry_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    outcome_horizon_bars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    hypothetical_gross_pnl_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hypothetical_net_pnl_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cost_schedule_version: Mapped[str] = mapped_column(SHORT, nullable=False)
+    risk_verdict: Mapped[str] = mapped_column(SHORT, nullable=False, default="NOT_EVALUATED")
+    no_trade_reason: Mapped[str | None] = mapped_column(LONG, nullable=True)
+    status: Mapped[str] = mapped_column(SHORT, nullable=False, default="OPEN")
+    feature_cutoff_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    outcome_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)

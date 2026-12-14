@@ -32,6 +32,11 @@ VALID_JOB_TYPES = frozenset({
     "monte_carlo",
     "agent_attribution",
     "ml_evaluate",
+    "regime_analysis",
+    "regime_strategy_evaluation",
+    "agent_independence_analysis",
+    "ml_dependence_evaluation",
+    "shadow_outcome_reconciliation",
 })
 VALID_INSTRUMENTS = frozenset({"CRUDEOIL", "CRUDEOILM"})
 VALID_TIMEFRAMES = frozenset({tf.value for tf in Timeframe})
@@ -629,6 +634,31 @@ def execute_research_job(db: Database, job: dict[str, Any], worker_id: str) -> d
         X, y, _ = build_feature_matrix(candles)
         ev = evaluate_walk_forward(X, y)
         result = {"instrument": inst, "timeframe": tf, "total_bars": len(candles), **(ev or {"status": "INSUFFICIENT_DATA"})}
+    elif jt == "regime_analysis":
+        from services.research.regime import analyze_regimes
+
+        result = analyze_regimes(candles, instrument=inst, timeframe=tf)
+    elif jt == "regime_strategy_evaluation":
+        from services.research.phase7_validation import run_regime_strategy_validation
+
+        def _on_val(stage_name: str, idx: int, total_s: int) -> None:
+            pct = 35.0 + (idx / max(total_s, 1)) * 50.0
+            if heartbeat_job(db, job_id, worker_id, progress_pct=pct, stage="COMPUTING", stage_detail=f"Phase 7 validation: {stage_name}", lease_seconds=180):
+                raise JobCancelledError(f"Cancelled during {stage_name}")
+
+        result = run_regime_strategy_validation(candles, instrument=inst, timeframe=tf, progress_cb=_on_val)
+    elif jt == "agent_independence_analysis":
+        from services.research.phase7_validation import run_agent_independence_study
+
+        result = run_agent_independence_study(db, candles, instrument=inst, timeframe=tf)
+    elif jt == "ml_dependence_evaluation":
+        from services.research.phase7_validation import run_dependence_aware_ml_validation
+
+        result = run_dependence_aware_ml_validation(candles, instrument=inst, timeframe=tf)
+    elif jt == "shadow_outcome_reconciliation":
+        from services.research.phase7_validation import reconcile_shadow_outcomes
+
+        result = reconcile_shadow_outcomes(db, candles, horizon_bars=int(params.get("horizon_bars", 4)))
     else:
         raise ValueError(f"Unsupported job_type: {jt}")
 

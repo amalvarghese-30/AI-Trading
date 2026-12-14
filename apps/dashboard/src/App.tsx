@@ -40,6 +40,9 @@ export function App() {
   const [dailyReport, setDailyReport] = useState<any>(null);
   const [researchJobs, setResearchJobs] = useState<any>(null);
   const [sysOps, setSysOps] = useState<any>(null);
+  const [regimeCur, setRegimeCur] = useState<any>(null);
+  const [manifestOut, setManifestOut] = useState<any>(null);
+  const [shadowOut, setShadowOut] = useState<any>(null);
   const [attrOut, setAttrOut] = useState<any>(null);
   const [stratCmp, setStratCmp] = useState<any>(null);
   const [mlEval, setMlEval] = useState<any>(null);
@@ -837,7 +840,7 @@ export function App() {
                   onClick={async () => {
                     setLoading(true);
                     try {
-                      const [cv, jb, rc, oc, dr, rj, so] = await Promise.all([
+                      const [cv, jb, rc, oc, dr, rj, so, rg, mf, sh] = await Promise.all([
                         apiGet("/api/history/coverage"),
                         apiGet("/api/history/jobs"),
                         apiGet("/api/recorder/status"),
@@ -845,6 +848,9 @@ export function App() {
                         apiGet("/api/research/daily-report"),
                         apiGet("/api/research/jobs?limit=15"),
                         apiGet("/api/system/operations"),
+                        apiGet(`/api/research/regimes/current?instrument=${symbol}&timeframe=${timeframe}`),
+                        apiGet(`/api/research/datasets/${symbol}/${timeframe}/manifest`),
+                        apiGet("/api/research/shadow/status"),
                       ]);
                       setHistCoverage(cv);
                       setHistJobs(jb);
@@ -853,6 +859,9 @@ export function App() {
                       setDailyReport(dr);
                       setResearchJobs(rj);
                       setSysOps(so);
+                      setRegimeCur(rg);
+                      setManifestOut(mf);
+                      setShadowOut(sh);
                     } finally { setLoading(false); }
                   }}
                   className="px-3 py-1.5 rounded text-xs font-bold border"
@@ -900,8 +909,46 @@ export function App() {
                 >
                   Queue Async Compare &amp; ML
                 </button>
+                <button
+                  onClick={async () => {
+                    setLoading(true);
+                    try {
+                      const j1: any = await apiPost("/api/research/jobs", { job_type: "regime_strategy_evaluation", instrument: symbol, timeframe: timeframe });
+                      const j2: any = await apiPost("/api/research/jobs", { job_type: "ml_dependence_evaluation", instrument: symbol, timeframe: timeframe });
+                      const [rj, so] = await Promise.all([apiGet("/api/research/jobs?limit=15"), apiGet("/api/system/operations")]);
+                      setResearchJobs(rj);
+                      setSysOps(so);
+                      setNotice(`Queued Phase 7 jobs: ${j1.job_id}, ${j2.job_id}`);
+                    } catch (e: any) { setError(e?.message || "Failed to enqueue Phase 7 jobs"); }
+                    finally { setLoading(false); }
+                  }}
+                  className="px-3 py-1.5 rounded text-xs font-bold text-white"
+                  style={{ background: "var(--accent)" }}
+                >
+                  Queue Phase 7 Validation
+                </button>
               </div>
             </div>
+
+            {(regimeCur || manifestOut || shadowOut) && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs mono">
+                <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                  <div className="font-bold">CAUSAL REGIME ({regimeCur?.method_version || "causal-regime-v1"})</div>
+                  <div>Regime: <StatusBadge status={regimeCur?.current?.regime || "UNKNOWN"} /></div>
+                  <div style={{ color: "var(--text-secondary)" }}>Conf: {regimeCur?.current?.confidence ?? "--"} · Cutoff (IST): {regimeCur?.current?.timestamp_ist || "--"}</div>
+                </div>
+                <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                  <div className="font-bold">DATASET MANIFEST</div>
+                  <div>{manifestOut?.dataset_version || "--"}</div>
+                  <div style={{ color: "var(--text-secondary)" }}>Bars: {manifestOut?.bar_count ?? 0} · Sessions (IST): {manifestOut?.trading_sessions_ist ?? 0} · {manifestOut?.continuous_series_status || "--"}</div>
+                </div>
+                <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                  <div className="font-bold">SHADOW LEDGER (PAPER ONLY)</div>
+                  <div>Recorded Decisions: {shadowOut?.count ?? 0}</div>
+                  <div style={{ color: "var(--text-secondary)" }}>Latest: {shadowOut?.decisions?.[0]?.decision_id || "none"} ({shadowOut?.decisions?.[0]?.status || "--"})</div>
+                </div>
+              </div>
+            )}
 
             {(researchJobs || sysOps) && (
               <div className="rounded-lg border p-4 space-y-2 text-xs mono" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>

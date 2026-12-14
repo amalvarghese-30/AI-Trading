@@ -685,6 +685,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "options_collector": container.options_collector.status(),
         }
 
+    # ------------------------------------------------- Phase 7 Research Endpoints
+    @app.get("/api/research/datasets/{instrument}/{timeframe}/manifest")
+    async def dataset_manifest(instrument: str, timeframe: str, _u=Depends(get_current_user)):
+        from services.market_data.contract_calendar import build_dataset_manifest
+
+        try:
+            return build_dataset_manifest(container.db, instrument, timeframe)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/research/regimes/current")
+    async def regimes_current(instrument: str = "CRUDEOIL", timeframe: str = "15m", _u=Depends(get_current_user)):
+        from services.research.regime import analyze_regimes
+
+        candles = container.backfill_service.load_candles(instrument=instrument, timeframe=timeframe, limit=250)
+        return analyze_regimes(candles, instrument=instrument, timeframe=timeframe)
+
+    @app.get("/api/research/shadow/status")
+    async def shadow_status(limit: int = 25, _u=Depends(get_current_user)):
+        from services.research.phase7_validation import get_shadow_summary
+
+        return get_shadow_summary(container.db, limit=min(limit, 100))
+
+    @app.post("/api/research/shadow/record")
+    async def shadow_record(request: Request, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.research.phase7_validation import record_shadow_decision
+        from services.research.regime import analyze_regimes
+
+        body = await request.json()
+        inst = str(body.get("instrument", "CRUDEOIL")).upper()
+        tf = str(body.get("timeframe", "15m"))
+        candles = container.backfill_service.load_candles(instrument=inst, timeframe=tf, limit=120)
+        if not candles:
+            raise HTTPException(status_code=422, detail=f"No closed candles for {inst} {tf}")
+        rg = analyze_regimes(candles, instrument=inst, timeframe=tf)
+        cur_rg = (rg.get("current") or {}).get("regime", "UNKNOWN_OR_INSUFFICIENT_DATA")
+        return record_shadow_decision(
+            container.db,
+            instrument=inst,
+            timeframe=tf,
+            regime=cur_rg,
+            direction=str(body.get("direction", "NO_TRADE")),
+            entry_price=candles[-1].close if str(body.get("direction", "NO_TRADE")).upper() in ("BUY", "SELL") else None,
+            feature_cutoff_at=candles[-1].timestamp,
+            no_trade_reason=body.get("no_trade_reason"),
+        )
+
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket):
         await websocket.accept()
