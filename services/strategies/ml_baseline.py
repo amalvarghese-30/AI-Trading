@@ -166,6 +166,21 @@ def evaluate_walk_forward(X: np.ndarray, y: np.ndarray, *, min_train: int = 15, 
     half = (z * math.sqrt((acc * (1.0 - acc) + (z * z) / (4.0 * total)) / total)) / denom
     ci_low, ci_high = max(0.0, center - half), min(1.0, center + half)
 
+    # Chronological moving-block bootstrap 95% CI to account for serial dependence
+    correct_arr = np.array([1.0 if p == a else 0.0 for p, a in zip(preds_bin, actuals)], dtype=float)
+    block_size = min(12, max(1, total // 10))
+    rng = np.random.default_rng(42)
+    n_blocks = max(1, math.ceil(total / block_size))
+    max_start = max(1, total - block_size + 1)
+    boot_accs: list[float] = []
+    for _ in range(400):
+        starts = rng.integers(0, max_start, size=n_blocks)
+        sampled = np.concatenate([correct_arr[s : s + block_size] for s in starts])[:total]
+        boot_accs.append(float(np.mean(sampled)))
+    boot_accs.sort()
+    bb_ci_low = boot_accs[int(0.025 * len(boot_accs))]
+    bb_ci_high = boot_accs[int(0.975 * len(boot_accs))]
+
     tpr = tp / max(tp + fn, 1)
     tnr = tn / max(tn + fp, 1)
     bal_acc = 0.5 * (tpr + tnr)
@@ -176,6 +191,7 @@ def evaluate_walk_forward(X: np.ndarray, y: np.ndarray, *, min_train: int = 15, 
     logloss = -sum(a * math.log(max(p, 1e-9)) + (1 - a) * math.log(max(1 - p, 1e-9)) for p, a in zip(probs, actuals)) / total
     base_rate = sum(actuals) / total
     maj_acc = max(base_rate, 1.0 - base_rate)
+    bb_p_val = sum(1 for b in boot_accs if b <= maj_acc) / len(boot_accs)
     # Training-prevalence baseline Brier score (strictly out-of-sample, no test leakage)
     baseline_brier = sum((tp_prev - a) ** 2 for tp_prev, a in zip(train_prev_probs, actuals)) / total
     # Simple Mann-Whitney U ROC-AUC
@@ -203,6 +219,9 @@ def evaluate_walk_forward(X: np.ndarray, y: np.ndarray, *, min_train: int = 15, 
         "samples": total,
         "accuracy": round(acc, 4),
         "accuracy_ci_95": [round(ci_low, 4), round(ci_high, 4)],
+        "accuracy_block_bootstrap_ci_95": [round(bb_ci_low, 4), round(bb_ci_high, 4)],
+        "block_bootstrap_block_size": block_size,
+        "block_bootstrap_p_value_vs_baseline": round(bb_p_val, 4),
         "balanced_accuracy": round(bal_acc, 4),
         "precision": round(prec, 4),
         "recall": round(rec, 4),

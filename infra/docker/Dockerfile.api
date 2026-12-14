@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY pyproject.toml README.md alembic.ini ./
+COPY pyproject.toml README.md alembic.ini .build_commit* ./
 COPY packages ./packages
 COPY services ./services
 COPY apps ./apps

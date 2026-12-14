@@ -13,6 +13,7 @@ for _env_key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "
 
 from apps.api.state import AppContainer
 from packages.common.logging import configure_logging, get_logger
+from packages.common.version import resolve_git_commit
 from services.research.jobs import (
     JobCancelledError,
     cancel_job_at_checkpoint,
@@ -29,7 +30,7 @@ async def run_worker(poll_seconds: float = 3.0) -> None:
     container = AppContainer.create()
     stop_event = asyncio.Event()
     worker_id = f"worker-{socket.gethostname()}-{os.getpid()}"
-    version = os.environ.get("APP_VERSION", "phase6")
+    version = resolve_git_commit()
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

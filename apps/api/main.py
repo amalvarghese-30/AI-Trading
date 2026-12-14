@@ -89,13 +89,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ------------------------------------------------------------------ health
     @app.get("/api/health")
     async def health():
-        import os
+        from packages.common.version import resolve_git_commit
 
         return {
             "status": "ok",
             "service": "stillworks-api",
             "version": container.settings.app_version,
-            "commit": os.environ.get("APP_COMMIT", "phase6"),
+            "commit": resolve_git_commit(),
             "trading_mode": container.settings.trading_mode.value,
             "live_trading_enabled": container.settings.live_trading_enabled,
             "market_data_mode": container.settings.market_data_mode,
@@ -665,8 +665,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/system/operations")
     async def system_operations(_u=Depends(get_current_user)):
-        import os
         import shutil
+        from packages.common.version import resolve_git_commit
         from services.research.jobs import get_worker_status
 
         usage = shutil.disk_usage(".")
@@ -675,7 +675,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         disk_level = "CRITICAL" if used_pct >= 95 else ("HIGH" if used_pct >= 90 else ("WARNING" if used_pct >= 85 else "OK"))
         return {
             "api_version": container.settings.app_version,
-            "commit": os.environ.get("APP_COMMIT", "phase6"),
+            "commit": resolve_git_commit(),
             "trading_mode": container.settings.trading_mode.value,
             "live_trading_enabled": container.settings.live_trading_enabled,
             "db_dialect": container.db.engine.dialect.name,

@@ -224,6 +224,9 @@ def test_ml_ci_and_strategy_sample_adequacy(tmp_path):
     assert ev is not None
     assert "accuracy_ci_95" in ev
     assert len(ev["accuracy_ci_95"]) == 2
+    assert "accuracy_block_bootstrap_ci_95" in ev
+    assert len(ev["accuracy_block_bootstrap_ci_95"]) == 2
+    assert "block_bootstrap_p_value_vs_baseline" in ev
     assert ev["model_status"] in ("NO_DEMONSTRATED_EDGE", "EDGE_DEMONSTRATED")
 
     cmp_no_cost = compare_strategies(candles, instrument="CRUDEOIL", timeframe="15m", use_cost_model=False)
