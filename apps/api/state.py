@@ -1,0 +1,315 @@
+"""Application dependency container for StillWorks AI Trading Intelligence."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from packages.common import timeutil
+from packages.common.settings import Settings, get_settings
+from packages.integrations.mcx import MarketDataPort, build_market_data_adapter
+from packages.schemas.agents import AgentOutput, AgentRunContext
+from services.trader_agents.consensus import AgentRunManager, EnsembleRun
+from packages.schemas.decision import DecisionPacket, LLMDecision, OrchestrationRun
+from packages.schemas.enums import DecisionAction, OrderOrigin, OrderSide, RiskVerdict, SourceGrade, TradingMode
+from packages.schemas.execution import OrderRequest
+from packages.schemas.risk import RiskContext, RiskDecision
+from services.execution.paper_broker import PaperBroker
+from services.feature_engine.indicators import FeatureVector, compute_features
+from services.market_data.contract_resolver import ContractResolver
+from services.market_data.provider_registry import ProviderCapabilityRegistry
+from services.market_data.tick_recorder import TickRecorder
+from services.news_intelligence.pipeline import NewsArchive
+from services.news_intelligence.sources import poll_official_feeds
+from services.orchestration.orchestrator import ResearchOrchestrator, build_decision_packet
+from services.results.ledger import ResultLedger
+from services.risk_engine.engine import RiskEngine
+from services.strategies.ml_baseline import LogisticDirectionModel, build_feature_matrix
+from services.strategies.simulation import run_bootstrap_time_machine
+
+
+@dataclass
+class AppContainer:
+    settings: Settings
+    market_port: MarketDataPort
+    contract_resolver: ContractResolver
+    provider_registry: ProviderCapabilityRegistry
+    tick_recorder: TickRecorder
+    news_archive: NewsArchive
+    agent_manager: AgentRunManager
+    orchestrator: ResearchOrchestrator
+    risk_engine: RiskEngine
+    paper_broker: PaperBroker
+    result_ledger: ResultLedger
+    latest_agent_outputs: list[AgentOutput] = field(default_factory=list)
+    latest_ensemble: EnsembleRun | None = None
+    latest_packet: DecisionPacket | None = None
+    latest_decision: LLMDecision | None = None
+    latest_orchestration: OrchestrationRun | None = None
+    latest_risk_decisions: list[RiskDecision] = field(default_factory=list)
+    latest_features: FeatureVector | None = None
+    latest_ml_calibration: dict | None = None
+    latest_scan: dict | None = None
+    _prev_options_total_oi: dict[str, float] = field(default_factory=dict)
+
+    @classmethod
+    def create(cls, settings: Settings | None = None) -> AppContainer:
+        cfg = settings or get_settings()
+        port = build_market_data_adapter(cfg)
+        archive = NewsArchive()
+        # Seed one verified public-domain fixture notice in fixture/synthetic mode only
+        if cfg.market_data_mode in ("fixture", "synthetic"):
+            doc, _ = archive.ingest_document(
+                source_slug="eia_petroleum",
+                source_grade=SourceGrade.OFFICIAL_PRIMARY,
+                url="https://www.eia.gov/petroleum/supply/weekly/",
+                title="EIA Weekly Petroleum Status Report (Fixture Reference)",
+                summary="Sample official EIA inventory fixture for offline research.",
+                published_at=datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc),
+                fetched_at=datetime(2026, 12, 10, 9, 5, tzinfo=timezone.utc),
+            )
+            archive.build_event_from_docs([doc], event_occurred_at=datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc))
+
+        return cls(
+            settings=cfg,
+            market_port=port,
+            contract_resolver=ContractResolver(port),
+            provider_registry=ProviderCapabilityRegistry(port),
+            tick_recorder=TickRecorder(cfg),
+            news_archive=archive,
+            agent_manager=AgentRunManager(),
+            orchestrator=ResearchOrchestrator(cfg),
+            risk_engine=RiskEngine(cfg),
+            paper_broker=PaperBroker(cfg),
+            result_ledger=ResultLedger(fees_configured=cfg.fees_configured),
+        )
+
+    async def poll_news(self) -> int:
+        if not self.settings.news_collection_enabled or self.settings.app_env == "test":
+            return 0
+        return await poll_official_feeds(self.settings, self.news_archive)
+
+    async def run_research_cycle(self, symbol: str = "CRUDEOIL") -> dict:
+        """Execute one end-to-end research -> agents -> orchestrator -> risk cycle."""
+        from packages.common.ids import new_id
+
+        scan_id = new_id("run")
+        started_at = timeutil.now_utc()
+        market_snapshot_id = new_id("msnap")
+        news_snapshot_id = new_id("nsnap")
+
+        contract = await self.contract_resolver.resolve_active(symbol, as_of_date=timeutil.to_ist(timeutil.now_utc()).date())
+        quote = await self.market_port.quote(symbol)
+        series = await self.market_port.history_candles(symbol, "15m", limit=200)
+        fv = compute_features(series.candles, symbol=symbol, depth=quote.depth, tick_size_inr=contract.tick_size_inr)
+        self.latest_features = fv
+
+        news_events = self.news_archive.retrieve_point_in_time(as_of=timeutil.now_utc(), limit=10, relevant_only=True)
+        numeric_features = {k: float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None for k, v in fv.values.items()}
+
+        # Enrich with live Options PCR, OI fallback, News Sentiment, ML Direction & Calibration, Monte Carlo, Analogue
+        try:
+            chain = await self.market_port.options_chain(symbol)
+            if chain.pcr is not None:
+                numeric_features["options_pcr"] = float(chain.pcr)
+            total_oi = float((chain.total_call_oi or 0.0) + (chain.total_put_oi or 0.0))
+            if numeric_features.get("oi_pct_change_5") is None and total_oi > 0:
+                prev_oi = self._prev_options_total_oi.get(symbol)
+                if prev_oi and prev_oi > 0:
+                    numeric_features["oi_pct_change_5"] = round(((total_oi - prev_oi) / prev_oi) * 100.0, 4)
+                else:
+                    numeric_features["oi_pct_change_5"] = 0.0
+                self._prev_options_total_oi[symbol] = total_oi
+        except Exception:
+            pass
+
+        if news_events:
+            bull_kws = ("attack", "strike", "houthi", "disruption", "outage", "sanction", "embargo", "opec cut", "production cut", "draw", "rebound", "rally", "shortage", "hormuz", "red sea", "blockade", "hurricane")
+            bear_kws = ("glut", "build", "surplus", "ceasefire", "truce", "output hike", "opec increase", "demand slump", "recession", "selloff", "fall", "drop")
+            scored = 0.0
+            counted = 0
+            for ev in news_events:
+                if ev.is_social_unverified:
+                    continue
+                txt = ev.headline.lower()
+                b = sum(1 for k in bull_kws if k in txt)
+                s = sum(1 for k in bear_kws if k in txt)
+                if b != s:
+                    scored += 1.0 if b > s else -1.0
+                    counted += 1
+            numeric_features["news_sentiment_score"] = round(scored / max(counted, 1), 3) if counted else 0.0
+
+        closed_bars = [c for c in series.candles if c.closed]
+        if len(closed_bars) >= 30:
+            try:
+                from services.strategies.ml_baseline import evaluate_walk_forward
+                X, y, _ = build_feature_matrix(closed_bars)
+                if len(X) >= 12:
+                    mdl = LogisticDirectionModel()
+                    mdl.fit(X[:-1], y[:-1])
+                    pred = mdl.predict_one(X[-1])
+                    numeric_features["ml_prob_up"] = pred.prob_up
+                self.latest_ml_calibration = evaluate_walk_forward(X, y)
+            except Exception:
+                pass
+            try:
+                last_px = closed_bars[-1].close
+                sim = run_bootstrap_time_machine(
+                    closed_bars,
+                    entry_price=last_px,
+                    target_price=last_px + 30.0,
+                    stop_price=last_px - 10.0,
+                    scenarios=200,
+                    seed=7,
+                )
+                numeric_features["mc_target_first_rate"] = sim.target_first_rate
+                numeric_features["mc_stop_first_rate"] = sim.stop_first_rate
+            except Exception:
+                pass
+            try:
+                # Simple nearest-return analogue over past windows
+                cur_r = (closed_bars[-1].close - closed_bars[-4].close) / closed_bars[-4].close
+                fwds = []
+                for idx in range(4, len(closed_bars) - 4):
+                    r = (closed_bars[idx].close - closed_bars[idx - 3].close) / closed_bars[idx - 3].close
+                    if abs(r - cur_r) < 0.005:
+                        fwds.append((closed_bars[idx + 4].close - closed_bars[idx].close) / closed_bars[idx].close)
+                if fwds:
+                    numeric_features["analogue_fwd_ret"] = sum(fwds) / len(fwds)
+            except Exception:
+                pass
+
+        ctx = AgentRunContext(
+            as_of=quote.exchange_timestamp,
+            instrument=symbol,
+            canonical_symbol=contract.canonical_symbol,
+            security_id=contract.security_id,
+            expiry=contract.expiry_date.isoformat(),
+            lot_size=1,
+            contract_size_barrels=contract.contract_size_barrels,
+            tick_size=contract.tick_size_inr,
+            market_snapshot_id=quote.provenance.provider,
+            market_data_status=quote.data_status,
+            features=numeric_features,
+            market_regime=fv.regime.value,
+            news_event_ids=[e.event_id for e in news_events],
+        )
+        outputs, ensemble = self.agent_manager.run_all(ctx)
+        self.latest_agent_outputs = outputs
+        self.latest_ensemble = ensemble
+
+        packet = build_decision_packet(
+            instrument=symbol,
+            canonical_symbol=contract.canonical_symbol,
+            security_id=contract.security_id,
+            expiry=contract.expiry_date.isoformat(),
+            market_snapshot_id=quote.provenance.provider,
+            market_data_status=quote.data_status,
+            market_regime=fv.regime.value,
+            outputs=outputs,
+            ensemble=ensemble,
+            news_events=news_events,
+            key_features={k: numeric_features.get(k) for k in ("ema_9", "ema_20", "rsi_14", "atr_14", "vwap")},
+        )
+        self.latest_packet = packet
+
+        decision, orch = await self.orchestrator.decide(packet)
+        self.latest_decision = decision
+        self.latest_orchestration = orch
+
+        # Risk gate: only evaluate when AI proposes BUY or SELL; NO_TRADE => NOT_EVALUATED
+        risk_dec = None
+        risk_status = "NOT_EVALUATED"
+        auto_order = None
+        if decision.decision in (DecisionAction.BUY, DecisionAction.SELL):
+            ref_px = quote.data.ltp or 5840.0
+            side = OrderSide.SELL if decision.decision.value == "SELL" else OrderSide.BUY
+            stop_px = (ref_px - 9.0) if side == OrderSide.BUY else (ref_px + 9.0)
+            target_px = (ref_px + 27.0) if side == OrderSide.BUY else (ref_px - 27.0)
+            r_ctx = RiskContext(
+                instrument=symbol,
+                canonical_symbol=contract.canonical_symbol,
+                security_id=contract.security_id,
+                expiry=contract.expiry_date.isoformat(),
+                side=side,
+                data_status=quote.data_status.value,
+                data_age_seconds=max(0.0, (quote.received_at - quote.exchange_timestamp).total_seconds()),
+                is_authentic_market_data=quote.provenance.is_authentic_market_data,
+                market_snapshot_id=market_snapshot_id,
+                reference_price=ref_px,
+                bid=quote.data.bid,
+                ask=quote.data.ask,
+                spread_ticks=quote.spread_ticks,
+                proposed_stop=stop_px,
+                proposed_target=target_px,
+                kill_switch_active=self.settings.kill_switch_enabled,
+            )
+            # Estimated round-trip MCX cost + 1 tick slippage per lot (~95 INR)
+            risk_dec = self.risk_engine.evaluate(
+                ctx=r_ctx,
+                contract=contract,
+                decision_id=decision.decision_id,
+                estimated_round_trip_cost_per_lot_inr=95.0,
+            )
+            risk_status = risk_dec.verdict.value
+            self.latest_risk_decisions.insert(0, risk_dec)
+            self.latest_risk_decisions = self.latest_risk_decisions[:100]
+
+            if (
+                self.settings.paper_auto_execute
+                and self.settings.trading_mode == TradingMode.PAPER
+                and not self.settings.live_trading_enabled
+                and risk_dec.verdict == RiskVerdict.PASS
+                and risk_dec.sizing.lots > 0
+            ):
+                req = OrderRequest(
+                    instrument=symbol,
+                    canonical_symbol=contract.canonical_symbol,
+                    security_id=contract.security_id,
+                    expiry=contract.expiry_date.isoformat(),
+                    side=side,
+                    lots=risk_dec.sizing.lots,
+                    limit_price=ref_px,
+                    reference_price=ref_px,
+                    stop_price=stop_px,
+                    target_price=target_px,
+                    idempotency_key=f"auto-{decision.decision_id}",
+                    origin=OrderOrigin.PAPER,
+                    risk_decision_id=risk_dec.risk_decision_id,
+                )
+                auto_order = (
+                    await self.paper_broker.place_order(
+                        req,
+                        market_bid=quote.data.bid,
+                        market_ask=quote.data.ask,
+                        contract_multiplier=contract.contract_size_barrels,
+                    )
+                ).model_dump(mode="json")
+
+        completed_at = timeutil.now_utc()
+        scan_meta = {
+            "run_id": scan_id,
+            "started_at": started_at.isoformat(),
+            "completed_at": completed_at.isoformat(),
+            "execution_status": "COMPLETED",
+            "market_snapshot_id": market_snapshot_id,
+            "news_snapshot_id": news_snapshot_id,
+            "agent_run_ids": ensemble.agent_run_ids,
+            "llm_request_id": orch.llm_request_id,
+            "llm_status": orch.llm_status,
+            "risk_evaluation_id": risk_dec.risk_decision_id if risk_dec else None,
+            "risk_status": risk_status,
+            "decision_id": decision.decision_id,
+        }
+        self.latest_scan = scan_meta
+
+        return {
+            "symbol": symbol,
+            "scan": scan_meta,
+            "ensemble": ensemble.model_dump(mode="json"),
+            "decision": decision.model_dump(mode="json"),
+            "orchestration": orch.model_dump(mode="json"),
+            "risk": risk_dec.model_dump(mode="json") if risk_dec else None,
+            "risk_status": risk_status,
+            "auto_paper_order": auto_order,
+        }

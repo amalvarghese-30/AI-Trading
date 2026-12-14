@@ -1,0 +1,34 @@
+{
+  "success": true,
+  "exchange": "MCX",
+  "segment": "MCX_COMM",
+  "currency": "INR",
+  "instruments": [
+    {
+      "symbol": "CRUDEOIL",
+      "name": "MCX Crude Oil Futures",
+      "exchange": "MCX",
+      "segment": "MCX_COMM",
+      "instrumentType": "FUTCOM",
+      "currency": "INR",
+      "priceUnit": "INR / barrel",
+      "contractSizeBarrels": 100,
+      "tickSizeInr": 1,
+      "tickValueInr": 100,
+      "assetClass": "future"
+    },
+    {
+      "symbol": "CRUDEOILM",
+      "name": "MCX Crude Oil Mini Futures",
+      "exchange": "MCX",
+      "segment": "MCX_COMM",
+      "instrumentType": "FUTCOM",
+      "currency": "INR",
+      "priceUnit": "INR / barrel",
+      "contractSizeBarrels": 10,
+      "tickSizeInr": 1,
+      "tickValueInr": 10,
+      "assetClass": "future"
+    }
+  ]
+}

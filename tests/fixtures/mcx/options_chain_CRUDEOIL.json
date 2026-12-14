@@ -1,0 +1,20 @@
+{
+  "success": true,
+  "root": "CRUDEOIL",
+  "expiry": "2026-12-16",
+  "underlyingLtp": 5842.0,
+  "atmStrike": 5850.0,
+  "pcr": 0.92,
+  "maxPainStrike": 5850.0,
+  "totalCallOi": 8400,
+  "totalPutOi": 7728,
+  "greeksSource": "black76-derived",
+  "riskFreeRate": 0.065,
+  "dataStatus": "LIVE",
+  "legs": [
+    {"strikeInr": 5800.0, "optionType": "CE", "ltp": 112.0, "bid": 110.0, "ask": 114.0, "volume": 420, "openInterest": 2400, "iv": 0.34, "delta": 0.61, "gamma": 0.0018, "thetaPerDay": -3.1, "vega": 4.2},
+    {"strikeInr": 5800.0, "optionType": "PE", "ltp": 68.0, "bid": 66.0, "ask": 70.0, "volume": 380, "openInterest": 2900, "iv": 0.35, "delta": -0.39, "gamma": 0.0018, "thetaPerDay": -3.0, "vega": 4.2},
+    {"strikeInr": 5850.0, "optionType": "CE", "ltp": 84.0, "bid": 82.0, "ask": 86.0, "volume": 610, "openInterest": 3400, "iv": 0.33, "delta": 0.50, "gamma": 0.0020, "thetaPerDay": -3.3, "vega": 4.4},
+    {"strikeInr": 5850.0, "optionType": "PE", "ltp": 91.0, "bid": 89.0, "ask": 93.0, "volume": 590, "openInterest": 3100, "iv": 0.33, "delta": -0.50, "gamma": 0.0020, "thetaPerDay": -3.2, "vega": 4.4}
+  ]
+}

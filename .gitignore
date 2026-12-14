@@ -1,0 +1,44 @@
+# Secrets -- never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+coverage.xml
+.ruff_cache/
+.mypy_cache/
+
+# Local databases / capture artifacts
+data/
+var/
+*.db
+*.sqlite3
+*.sqlite
+captures/
+
+# Node / dashboard
+node_modules/
+apps/dashboard/dist/
+apps/dashboard/.vite/
+*.tsbuildinfo
+
+# Logs
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local reference project
+tickwire-project/

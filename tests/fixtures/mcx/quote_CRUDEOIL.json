@@ -1,0 +1,55 @@
+{
+  "success": true,
+  "symbol": "CRUDEOIL",
+  "dataStatus": "LIVE",
+  "provider": "angelone",
+  "exchangeTimestamp": "2026-12-10T10:29:58.000Z",
+  "timestampIst": "2026-12-10T15:59:58.000+05:30",
+  "instrument": {
+    "exchange": "MCX",
+    "segment": "MCX_COMM",
+    "securityId": "576264",
+    "underlyingSymbol": "CRUDEOIL",
+    "tradingSymbol": "CRUDEOIL18DEC26FUT",
+    "canonicalSymbol": "CRUDEOIL@2026-12-18",
+    "expiryDate": "2026-12-18",
+    "expiryMonth": "2026-12",
+    "contractSizeBarrels": 100,
+    "tickSizeInr": 1.0,
+    "tickSizePaise": 100
+  },
+  "data": {
+    "ltp": 5842.0,
+    "ltq": 2,
+    "bid": 5841.0,
+    "ask": 5843.0,
+    "bidSize": 14,
+    "askSize": 11,
+    "open": 5810.0,
+    "high": 5856.0,
+    "low": 5798.0,
+    "close": 5842.0,
+    "previousClose": 5805.0,
+    "averagePrice": 5829.0,
+    "volume": 18420,
+    "openInterest": 12450,
+    "previousOpenInterest": 12100
+  },
+  "depth": {
+    "levels": 5,
+    "buy": [
+      {"price": 5841.0, "quantity": 14, "orders": 4},
+      {"price": 5840.0, "quantity": 22, "orders": 7},
+      {"price": 5839.0, "quantity": 18, "orders": 5},
+      {"price": 5838.0, "quantity": 30, "orders": 9},
+      {"price": 5837.0, "quantity": 25, "orders": 6}
+    ],
+    "sell": [
+      {"price": 5843.0, "quantity": 11, "orders": 3},
+      {"price": 5844.0, "quantity": 19, "orders": 6},
+      {"price": 5845.0, "quantity": 24, "orders": 8},
+      {"price": 5846.0, "quantity": 16, "orders": 4},
+      {"price": 5847.0, "quantity": 28, "orders": 7}
+    ]
+  }
+}

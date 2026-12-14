@@ -1,0 +1,38 @@
+{
+  "success": true,
+  "symbol": "CRUDEOILM",
+  "dataStatus": "LIVE",
+  "provider": "angelone",
+  "exchangeTimestamp": "2026-12-10T10:29:58.000Z",
+  "timestampIst": "2026-12-10T15:59:58.000+05:30",
+  "instrument": {
+    "exchange": "MCX",
+    "segment": "MCX_COMM",
+    "securityId": "576265",
+    "underlyingSymbol": "CRUDEOILM",
+    "tradingSymbol": "CRUDEOILM18DEC26FUT",
+    "canonicalSymbol": "CRUDEOILM@2026-12-18",
+    "expiryDate": "2026-12-18",
+    "expiryMonth": "2026-12",
+    "contractSizeBarrels": 10,
+    "tickSizeInr": 1.0,
+    "tickSizePaise": 100
+  },
+  "data": {
+    "ltp": 5843.0,
+    "ltq": 5,
+    "bid": 5842.0,
+    "ask": 5844.0,
+    "bidSize": 32,
+    "askSize": 28,
+    "open": 5811.0,
+    "high": 5857.0,
+    "low": 5799.0,
+    "close": 5843.0,
+    "previousClose": 5806.0,
+    "averagePrice": 5830.0,
+    "volume": 42100,
+    "openInterest": 28900,
+    "previousOpenInterest": 28400
+  }
+}

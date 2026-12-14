@@ -1,0 +1,19 @@
+{
+  "success": true,
+  "symbol": "CRUDEOIL",
+  "timeframe": "15m",
+  "dataStatus": "HISTORICAL",
+  "provider": "angelone",
+  "candles": [
+    {"timeMs": 1796889600000, "timestamp": "2026-12-10T08:00:00Z", "open": 5802.0, "high": 5812.0, "low": 5798.0, "close": 5809.0, "volume": 1200, "openInterest": 12100, "closed": true},
+    {"timeMs": 1796890500000, "timestamp": "2026-12-10T08:15:00Z", "open": 5809.0, "high": 5818.0, "low": 5806.0, "close": 5815.0, "volume": 1350, "openInterest": 12150, "closed": true},
+    {"timeMs": 1796891400000, "timestamp": "2026-12-10T08:30:00Z", "open": 5815.0, "high": 5824.0, "low": 5811.0, "close": 5820.0, "volume": 1480, "openInterest": 12210, "closed": true},
+    {"timeMs": 1796892300000, "timestamp": "2026-12-10T08:45:00Z", "open": 5820.0, "high": 5826.0, "low": 5814.0, "close": 5817.0, "volume": 1190, "openInterest": 12220, "closed": true},
+    {"timeMs": 1796893200000, "timestamp": "2026-12-10T09:00:00Z", "open": 5817.0, "high": 5831.0, "low": 5816.0, "close": 5829.0, "volume": 1620, "openInterest": 12290, "closed": true},
+    {"timeMs": 1796894100000, "timestamp": "2026-12-10T09:15:00Z", "open": 5829.0, "high": 5838.0, "low": 5825.0, "close": 5835.0, "volume": 1710, "openInterest": 12340, "closed": true},
+    {"timeMs": 1796895000000, "timestamp": "2026-12-10T09:30:00Z", "open": 5835.0, "high": 5844.0, "low": 5831.0, "close": 5840.0, "volume": 1820, "openInterest": 12380, "closed": true},
+    {"timeMs": 1796895900000, "timestamp": "2026-12-10T09:45:00Z", "open": 5840.0, "high": 5849.0, "low": 5836.0, "close": 5845.0, "volume": 1950, "openInterest": 12410, "closed": true},
+    {"timeMs": 1796896800000, "timestamp": "2026-12-10T10:00:00Z", "open": 5845.0, "high": 5856.0, "low": 5839.0, "close": 5841.0, "volume": 2100, "openInterest": 12440, "closed": true},
+    {"timeMs": 1796897700000, "timestamp": "2026-12-10T10:15:00Z", "open": 5841.0, "high": 5846.0, "low": 5838.0, "close": 5842.0, "volume": 1640, "openInterest": 12450, "closed": true}
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "success": true,
+  "service": "mcx-crudeoil-market-data",
+  "uptimeSeconds": 1420,
+  "timestamp": "2026-12-10T10:30:00.000Z",
+  "timestampIst": "2026-12-10T16:00:00.000+05:30",
+  "tickwireProviders": ["mcx-angelone"],
+  "session": {
+    "exchange": "MCX",
+    "segment": "MCX_COMM",
+    "timezone": "Asia/Kolkata",
+    "istNow": "2026-12-10T16:00:00.000+05:30",
+    "isOpen": true,
+    "phase": "OPEN",
+    "isWeekday": true,
+    "usDstActive": false,
+    "sessionWindowIst": "09:00-23:55"
+  },
+  "providerConnected": true,
+  "stats": {
+    "staleThresholdMs": 15000,
+    "websocket": {
+      "state": "CONNECTED",
+      "connected": true,
+      "subscriptionCount": 2,
+      "reconnectAttempts": 0,
+      "reconnectCount": 0,
+      "packetsReceived": 312,
+      "lastTickAt": "2026-12-10T10:29:59.000Z"
+    },
+    "validation": {
+      "acceptedTicks": 310,
+      "duplicateTicksDropped": 2,
+      "invalidTicksRejected": 0
+    },
+    "trackedContracts": [
+      {
+        "securityId": "576264",
+        "symbol": "CRUDEOIL@2026-12-18",
+        "dataStatus": "LIVE",
+        "receivedAt": "2026-12-10T10:29:59.000Z"
+      }
+    ]
+  }
+}

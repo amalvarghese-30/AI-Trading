@@ -1,0 +1,25 @@
+{
+  "success": true,
+  "contracts": {
+    "CRUDEOIL": {
+      "securityId": "576264",
+      "tradingSymbol": "CRUDEOIL18DEC26FUT",
+      "canonicalSymbol": "CRUDEOIL@2026-12-18",
+      "expiryDate": "2026-12-18",
+      "expiryMonth": "2026-12",
+      "contractSizeBarrels": 100,
+      "tickSizeInr": 1.0,
+      "tickSizePaise": 100
+    },
+    "CRUDEOILM": {
+      "securityId": "576265",
+      "tradingSymbol": "CRUDEOILM18DEC26FUT",
+      "canonicalSymbol": "CRUDEOILM@2026-12-18",
+      "expiryDate": "2026-12-18",
+      "expiryMonth": "2026-12",
+      "contractSizeBarrels": 10,
+      "tickSizeInr": 1.0,
+      "tickSizePaise": 100
+    }
+  }
+}

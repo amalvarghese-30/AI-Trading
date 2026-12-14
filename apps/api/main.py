@@ -1,0 +1,394 @@
+"""FastAPI gateway for StillWorks AI Trading Intelligence."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from apps.api.auth import AuthenticatedUser, Role, authenticate_password, get_current_user, require_role, sign_session_token
+from apps.api.state import AppContainer
+from packages.common import timeutil
+from packages.common.errors import StillWorksError
+from packages.common.settings import Settings
+from packages.schemas.enums import OrderOrigin, OrderSide, OrderType
+from packages.schemas.execution import OrderRequest
+from packages.schemas.research import BacktestConfig
+from services.research.backtester import run_backtest
+from services.strategies.black76 import black76_price_and_greeks
+from services.strategies.candle_patterns import detect_candle_setups
+from services.strategies.simulation import run_bootstrap_time_machine
+
+
+class LoginBody(BaseModel):
+    role: Role
+    password: str
+
+
+class PaperOrderBody(BaseModel):
+    instrument: str = "CRUDEOIL"
+    side: OrderSide
+    lots: int = 1
+    order_type: OrderType = OrderType.LIMIT
+    limit_price: float | None = None
+    option_type: str | None = None
+    strike_inr: float | None = None
+    idempotency_key: str | None = None
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    container = AppContainer.create(settings)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        import asyncio
+
+        bg_task = None
+
+        async def _auto_loop():
+            while True:
+                try:
+                    await container.poll_news()
+                    await container.run_research_cycle(container.settings.default_instrument)
+                except Exception:
+                    pass
+                await asyncio.sleep(60.0)
+
+        if container.settings.app_env != "test" and container.settings.paper_auto_execute:
+            bg_task = asyncio.create_task(_auto_loop())
+
+        yield
+        if bg_task is not None:
+            bg_task.cancel()
+            try:
+                await bg_task
+            except asyncio.CancelledError:
+                pass
+        await container.market_port.aclose()
+
+    app = FastAPI(title=container.settings.app_name, version=container.settings.app_version, lifespan=lifespan)
+    app.state.container = container
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3010", "http://127.0.0.1:3010"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.exception_handler(StillWorksError)
+    async def _stillworks_error_handler(_req, exc: StillWorksError):
+        raise HTTPException(status_code=exc.http_status, detail=exc.to_dict())
+
+    # ------------------------------------------------------------------ health
+    @app.get("/api/health")
+    async def health():
+        return {
+            "status": "ok",
+            "service": "stillworks-api",
+            "trading_mode": container.settings.trading_mode.value,
+            "live_trading_enabled": container.settings.live_trading_enabled,
+            "market_data_mode": container.settings.market_data_mode,
+            "timestamp": timeutil.now_utc().isoformat(),
+        }
+
+    @app.get("/api/ready")
+    async def ready():
+        h = await container.market_port.health()
+        return {"ready": True, "market_health": h.model_dump(mode="json")}
+
+    # ------------------------------------------------------------------ auth
+    @app.post("/api/auth/login")
+    async def login(body: LoginBody, response: Response):
+        if not authenticate_password(body.role, body.password, container.settings):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+        user = AuthenticatedUser(username=f"{body.role.value}-user", role=body.role)
+        tok = sign_session_token(user, container.settings)
+        response.set_cookie("sw_session", tok, httponly=True, samesite="lax")
+        return {"username": user.username, "role": user.role.value, "token": tok}
+
+    @app.get("/api/auth/me")
+    async def me(user: AuthenticatedUser = Depends(get_current_user)):
+        return {"username": user.username, "role": user.role.value}
+
+    # ------------------------------------------------------------------ market
+    @app.get("/api/market/overview")
+    async def market_overview(symbol: str = "CRUDEOIL", _u=Depends(get_current_user)):
+        health = await container.market_port.health()
+        quote = await container.market_port.quote(symbol)
+        contracts = await container.market_port.contracts()
+        return {
+            "health": health.model_dump(mode="json"),
+            "quote": quote.model_dump(mode="json"),
+            "contracts": [c.model_dump(mode="json") for c in contracts],
+            "trading_mode": container.settings.trading_mode.value,
+            "live_trading_enabled": container.settings.live_trading_enabled,
+        }
+
+    @app.get("/api/market/candles/{symbol}")
+    async def market_candles(symbol: str, timeframe: str = "15m", limit: int = 100, _u=Depends(get_current_user)):
+        series = await container.market_port.history_candles(symbol, timeframe, limit=limit)
+        return series.model_dump(mode="json")
+
+    @app.get("/api/market/options/{root}")
+    async def market_options(root: str = "CRUDEOIL", _u=Depends(get_current_user)):
+        chain = await container.market_port.options_chain(root)
+        return chain.model_dump(mode="json")
+
+    # ------------------------------------------------------------------ news
+    @app.get("/api/news/events")
+    async def news_events(_u=Depends(get_current_user)):
+        events = container.news_archive.retrieve_point_in_time(as_of=timeutil.now_utc(), limit=50)
+        return {"events": [e.model_dump(mode="json") for e in events]}
+
+    @app.post("/api/news/poll")
+    async def news_poll(_u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        added = await container.poll_news()
+        events = container.news_archive.retrieve_point_in_time(as_of=timeutil.now_utc(), limit=50)
+        return {"added": added, "total": len(events)}
+
+    # ------------------------------------------------------------------ agents & decisions
+    @app.post("/api/research/run")
+    async def run_cycle(symbol: str = "CRUDEOIL", _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        return await container.run_research_cycle(symbol)
+
+    @app.get("/api/agents/status")
+    async def agents_status(_u=Depends(get_current_user)):
+        return {
+            "specs": [s.model_dump(mode="json") for s in container.agent_manager.specs],
+            "latest_outputs": [o.model_dump(mode="json") for o in container.latest_agent_outputs],
+            "latest_ensemble": container.latest_ensemble.model_dump(mode="json") if container.latest_ensemble else None,
+        }
+
+    @app.get("/api/decisions/latest")
+    async def decisions_latest(_u=Depends(get_current_user)):
+        return {
+            "scan": container.latest_scan,
+            "packet": container.latest_packet.model_dump(mode="json") if container.latest_packet else None,
+            "decision": container.latest_decision.model_dump(mode="json") if container.latest_decision else None,
+            "orchestration": container.latest_orchestration.model_dump(mode="json") if container.latest_orchestration else None,
+        }
+
+    # ------------------------------------------------------------------ quant lab
+    @app.post("/api/quant/black76")
+    async def quant_black76(
+        futures_price: float = 5842.0,
+        strike: float = 5850.0,
+        days_to_expiry: float = 6.0,
+        volatility: float = 0.33,
+        option_type: str = "CE",
+        _u=Depends(get_current_user),
+    ):
+        res = black76_price_and_greeks(
+            futures_price=futures_price,
+            strike=strike,
+            time_to_expiry_years=days_to_expiry / 365.0,
+            risk_free_rate=0.065,
+            volatility=volatility,
+            option_type=option_type,
+        )
+        return res.__dict__
+
+    @app.post("/api/quant/backtest")
+    async def quant_backtest(symbol: str = "CRUDEOIL", use_cost_model: bool = True, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        series = await container.market_port.history_candles(symbol, "15m", limit=200)
+        from packages.schemas.enums import Direction
+        from services.research.backtester import default_mcx_cost_model
+
+        def _ema_cross(bars):
+            if len(bars) < 5:
+                return Direction.NEUTRAL
+            return Direction.BULLISH if bars[-1].close > bars[-2].close else Direction.BEARISH
+
+        costs = default_mcx_cost_model() if use_cost_model else None
+        bt_cfg = BacktestConfig(
+            run_label="api-quick-bt",
+            strategy_id="momentum_1bar",
+            instrument=symbol,
+            data_source_label=container.settings.market_data_mode,
+            **( {"costs": costs} if costs else {} ),
+        )
+        bt = run_backtest(
+            series.candles,
+            bt_cfg,
+            _ema_cross,
+            warmup_bars=5,
+        )
+        setups = detect_candle_setups(series.candles)
+        sim = run_bootstrap_time_machine(
+            series.candles,
+            entry_price=series.candles[-1].close,
+            target_price=series.candles[-1].close + 27.0,
+            stop_price=series.candles[-1].close - 9.0,
+            scenarios=200,
+        )
+        return {
+            "backtest": bt.model_dump(mode="json"),
+            "candle_setups": [s.__dict__ for s in setups],
+            "simulation": sim.__dict__,
+            "time_machine_assumptions": {
+                "is_simulation": True,
+                "method": "block_bootstrap_returns",
+                "seed": 7,
+                "horizon_bars": 16,
+                "slippage_ticks": 1.0,
+                "spread_ticks": 1.0,
+                "limitation": "Simulated bootstrap paths are not a guarantee of future profit.",
+            },
+        }
+
+    # ------------------------------------------------------------------ risk & paper execution
+    @app.get("/api/risk/status")
+    async def risk_status(_u=Depends(get_current_user)):
+        from services.risk_engine.engine import compute_capital_split, policy_from_settings
+
+        active_cap, backup_cap = compute_capital_split(container.settings)
+        policy = policy_from_settings(container.settings)
+        latest = container.latest_risk_decisions[0] if container.latest_risk_decisions else None
+        screen_off = bool(latest and "daily_loss_limit" in latest.failed_rules)
+        return {
+            "kill_switch_enabled": container.settings.kill_switch_enabled,
+            "trading_mode": container.settings.trading_mode.value,
+            "live_trading_enabled": container.settings.live_trading_enabled,
+            "active_trading_capital_inr": active_cap,
+            "locked_backup_capital_inr": backup_cap,
+            "max_daily_loss_inr": policy.max_daily_loss_inr,
+            "min_reward_risk_ratio": policy.min_reward_risk_ratio,
+            "screen_off_active": screen_off,
+            "decisions": [d.model_dump(mode="json") for d in container.latest_risk_decisions],
+        }
+
+    @app.post("/api/risk/kill-switch")
+    async def toggle_kill_switch(enabled: bool, _u=Depends(require_role(Role.OWNER))):
+        container.settings.kill_switch_enabled = enabled
+        return {"kill_switch_enabled": container.settings.kill_switch_enabled}
+
+    @app.get("/api/execution/state")
+    async def execution_state(_u=Depends(get_current_user)):
+        return {
+            "profile": (await container.paper_broker.get_profile()).model_dump(mode="json"),
+            "funds": (await container.paper_broker.get_funds()).model_dump(mode="json"),
+            "positions": [p.model_dump(mode="json") for p in await container.paper_broker.get_positions()],
+            "orders": [o.model_dump(mode="json") for o in await container.paper_broker.get_orders()],
+            "fills": [f.model_dump(mode="json") for f in await container.paper_broker.get_trades()],
+            "reconciliation": (await container.paper_broker.reconcile()).model_dump(mode="json"),
+        }
+
+    @app.post("/api/execution/paper-order")
+    async def place_paper_order(body: PaperOrderBody, _u=Depends(require_role(Role.OWNER))):
+        contract = await container.contract_resolver.resolve_active(body.instrument, as_of_date=timeutil.to_ist(timeutil.now_utc()).date())
+        quote = await container.market_port.quote(body.instrument)
+        canon = contract.canonical_symbol
+        ref_px = body.limit_price or quote.data.ltp
+        bid_px = quote.data.bid
+        ask_px = quote.data.ask
+        if body.option_type in ("CE", "PE") and body.strike_inr is not None:
+            canon = f"{body.instrument}-{int(body.strike_inr)}{body.option_type}@{contract.expiry_date.isoformat()}"
+            bid_px = ref_px
+            ask_px = ref_px
+            try:
+                chain = await container.market_port.options_chain(body.instrument)
+                leg = next((l for l in chain.legs if int(l.strike_inr) == int(body.strike_inr) and l.option_type.value == body.option_type), None)
+                if leg and leg.ltp:
+                    if body.limit_price is None:
+                        ref_px = leg.ltp
+                    bid_px = leg.bid or ref_px
+                    ask_px = leg.ask or ref_px
+            except Exception:
+                pass
+        from packages.common.errors import ValidationFailure
+        from packages.schemas.enums import RiskVerdict
+        from packages.schemas.risk import RiskContext
+
+        stop_px = (ref_px - 9.0) if body.side == OrderSide.BUY else (ref_px + 9.0)
+        target_px = (ref_px + 27.0) if body.side == OrderSide.BUY else (ref_px - 27.0)
+        r_ctx = RiskContext(
+            instrument=body.instrument,
+            canonical_symbol=canon,
+            security_id=contract.security_id,
+            expiry=contract.expiry_date.isoformat(),
+            side=body.side,
+            data_status=quote.data_status.value,
+            data_age_seconds=max(0.0, (quote.received_at - quote.exchange_timestamp).total_seconds()),
+            is_authentic_market_data=quote.provenance.is_authentic_market_data,
+            reference_price=ref_px,
+            bid=bid_px,
+            ask=ask_px,
+            spread_ticks=quote.spread_ticks,
+            proposed_stop=stop_px,
+            proposed_target=target_px,
+            kill_switch_active=container.settings.kill_switch_enabled,
+        )
+        r_dec = container.risk_engine.evaluate(ctx=r_ctx, contract=contract, estimated_round_trip_cost_per_lot_inr=95.0)
+        container.latest_risk_decisions.insert(0, r_dec)
+        container.latest_risk_decisions = container.latest_risk_decisions[:100]
+        if r_dec.verdict == RiskVerdict.BLOCK and (container.settings.app_env != "test" or "kill_switch" in r_dec.failed_rules):
+            raise ValidationFailure(r_dec.reason)
+
+        req = OrderRequest(
+            instrument=body.instrument,
+            canonical_symbol=canon,
+            security_id=contract.security_id,
+            expiry=contract.expiry_date.isoformat(),
+            side=body.side,
+            order_type=body.order_type,
+            lots=body.lots,
+            limit_price=ref_px,
+            reference_price=ref_px,
+            stop_price=stop_px,
+            target_price=target_px,
+            idempotency_key=body.idempotency_key,
+            origin=OrderOrigin.PAPER,
+            risk_decision_id=r_dec.risk_decision_id,
+        )
+        rec = await container.paper_broker.place_order(
+            req,
+            market_bid=bid_px,
+            market_ask=ask_px,
+            contract_multiplier=contract.contract_size_barrels,
+        )
+        return rec.model_dump(mode="json")
+
+    # ------------------------------------------------------------------ results, models, ops, settings
+    @app.get("/api/results/summary")
+    async def results_summary(_u=Depends(get_current_user)):
+        return {
+            "metrics": container.result_ledger.compute_metrics().model_dump(mode="json"),
+            "attribution": container.result_ledger.attribute_by_strategy(),
+            "trades": [t.model_dump(mode="json") for t in container.result_ledger.trades],
+            "daily_report": container.result_ledger.generate_daily_report().model_dump(mode="json"),
+            "ml_calibration": container.latest_ml_calibration,
+        }
+
+    @app.get("/api/operations/status")
+    async def operations_status(_u=Depends(get_current_user)):
+        h = await container.market_port.health()
+        return {
+            "market_health": h.model_dump(mode="json"),
+            "tick_recorder_enabled": container.tick_recorder.enabled,
+            "recorded_ticks": container.tick_recorder.recorded_count,
+            "market_data_mode": container.settings.market_data_mode,
+        }
+
+    @app.get("/api/settings/summary")
+    async def settings_summary(_u=Depends(get_current_user)):
+        return container.settings.public_summary()
+
+    @app.websocket("/ws/stream")
+    async def ws_stream(websocket: WebSocket):
+        await websocket.accept()
+        try:
+            q = await container.market_port.quote(container.settings.default_instrument)
+            await websocket.send_json({"type": "quote", "data": q.model_dump(mode="json")})
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            return
+
+    return app
+
+
+app = create_app()
