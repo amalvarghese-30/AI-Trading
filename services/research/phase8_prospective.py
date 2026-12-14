@@ -39,7 +39,7 @@ _TF_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "10m": 600, "15m": 900, "30m": 18
 logger = logging.getLogger(__name__)
 
 
-def _resolve_verified_security_id(
+def resolve_verified_security_id(
     db: Database,
     instrument: str,
     timeframe: str,
@@ -99,6 +99,9 @@ def _resolve_verified_security_id(
     raise ValueError(
         f"CONTRACT_AMBIGUOUS: multiple contracts exist for {inst} {timeframe} ({sorted(known_map)}); specify security_id explicitly"
     )
+
+
+_resolve_verified_security_id = resolve_verified_security_id
 
 
 def record_idempotent_shadow_decision(

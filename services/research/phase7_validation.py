@@ -256,6 +256,7 @@ def record_shadow_decision(
     direction: str,
     entry_price: float | None,
     feature_cutoff_at,
+    security_id: str | None = None,
     no_trade_reason: str | None = None,
     dataset_version: str | None = None,
     risk_verdict: str = "NOT_EVALUATED",
@@ -269,6 +270,7 @@ def record_shadow_decision(
         row = ShadowDecisionRow(
             decision_id=did,
             instrument=spec.root,
+            security_id=security_id,
             timeframe=timeframe,
             dataset_version=dataset_version,
             regime=regime,
@@ -294,26 +296,51 @@ def record_shadow_decision(
         }
 
 
+_INVALID_SECURITY_IDS = {"", "unknown", "none", "null", "placeholder"}
+
+
+def _is_valid_contract_id(sec_id: str | None) -> bool:
+    cleaned = (sec_id or "").strip()
+    return bool(cleaned) and cleaned.lower() not in _INVALID_SECURITY_IDS
+
+
 def reconcile_shadow_outcomes(db: Database, candles: list[Candle], *, horizon_bars: int = 4) -> dict[str, Any]:
-    """Attach observed post-decision outcomes ONLY from same-contract closed candles strictly after feature_cutoff_at."""
+    """Attach observed post-decision outcomes ONLY from same-contract closed candles strictly after feature_cutoff_at.
+
+    Fail-closed: rows with missing, empty, or placeholder security_id are never reconciled.
+    """
+
+    if horizon_bars <= 0:
+        raise ValueError(f"horizon_bars must be >= 1, got {horizon_bars}")
 
     closed = sorted((c for c in candles if c.closed), key=lambda c: c.time_ms)
     reconciled = 0
+    skipped_missing_contract_id = 0
+    insufficient_same_contract_history = 0
+    diagnostics: list[dict[str, str]] = []
+
     with db.session() as s:
         open_rows = s.execute(select(ShadowDecisionRow).where(ShadowDecisionRow.status == "OPEN")).scalars().all()
         for row in open_rows:
-            spec = get_contract_spec(row.instrument)
-            if row.security_id:
-                future = [
-                    c for c in closed
-                    if c.timestamp > row.feature_cutoff_at
-                    and c.security_id == row.security_id
-                    and (not c.canonical_symbol or c.canonical_symbol.startswith(f"{spec.root}@") or c.canonical_symbol == spec.root)
-                ]
-            else:
-                future = [c for c in closed if c.timestamp > row.feature_cutoff_at]
-            if len(future) < horizon_bars or row.entry_price is None:
+            if not _is_valid_contract_id(row.security_id):
+                skipped_missing_contract_id += 1
+                diagnostics.append({"decision_id": row.decision_id, "reason": "MISSING_CONTRACT_ID"})
                 continue
+
+            sec_id = row.security_id.strip()  # type: ignore[union-attr]
+            spec = get_contract_spec(row.instrument)
+            future = [
+                c
+                for c in closed
+                if c.timestamp > row.feature_cutoff_at
+                and c.security_id == sec_id
+                and (not c.canonical_symbol or c.canonical_symbol.startswith(f"{spec.root}@") or c.canonical_symbol == spec.root)
+            ]
+            if len(future) < horizon_bars or row.entry_price is None:
+                insufficient_same_contract_history += 1
+                diagnostics.append({"decision_id": row.decision_id, "reason": "INSUFFICIENT_SAME_CONTRACT_HISTORY"})
+                continue
+
             exit_c = future[horizon_bars - 1]
             sign = 1.0 if row.direction == "BUY" else -1.0
             gross = (exit_c.close - row.entry_price) * sign * spec.multiplier_barrels
@@ -327,18 +354,37 @@ def reconcile_shadow_outcomes(db: Database, candles: list[Candle], *, horizon_ba
             row.outcome_at = exit_c.timestamp
             row.status = "RECONCILED"
             reconciled += 1
-    return {"reconciled_count": reconciled}
+
+        open_with_verified = sum(1 for r in open_rows if r.status == "OPEN" and _is_valid_contract_id(r.security_id))
+        open_missing_id = sum(1 for r in open_rows if r.status == "OPEN" and not _is_valid_contract_id(r.security_id))
+
+    return {
+        "reconciled_count": reconciled,
+        "skipped_missing_contract_id": skipped_missing_contract_id,
+        "insufficient_same_contract_history": insufficient_same_contract_history,
+        "open_with_verified_contract": open_with_verified,
+        "open_missing_contract_id": open_missing_id,
+        "diagnostics": diagnostics[:50],
+    }
 
 
 def get_shadow_summary(db: Database, *, limit: int = 25) -> dict[str, Any]:
     with db.session() as s:
         rows = s.execute(select(ShadowDecisionRow).order_by(ShadowDecisionRow.created_at.desc()).limit(limit)).scalars().all()
+        open_rows = s.execute(select(ShadowDecisionRow).where(ShadowDecisionRow.status == "OPEN")).scalars().all()
+        open_with_verified = sum(1 for r in open_rows if _is_valid_contract_id(r.security_id))
+        open_missing_id = sum(1 for r in open_rows if not _is_valid_contract_id(r.security_id))
         return {
             "count": len(rows),
+            "legacy_diagnostics": {
+                "open_with_verified_contract": open_with_verified,
+                "open_missing_contract_id": open_missing_id,
+            },
             "decisions": [
                 {
                     "decision_id": r.decision_id,
                     "instrument": r.instrument,
+                    "security_id": r.security_id,
                     "timeframe": r.timeframe,
                     "regime": r.regime,
                     "direction": r.direction,

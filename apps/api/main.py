@@ -700,11 +700,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc))
 
     @app.get("/api/research/regimes/current")
-    async def regimes_current(instrument: str = "CRUDEOIL", timeframe: str = "15m", _u=Depends(get_current_user)):
+    async def regimes_current(
+        instrument: str = "CRUDEOIL",
+        timeframe: str = "15m",
+        security_id: str | None = None,
+        _u=Depends(get_current_user),
+    ):
+        from services.research.phase8_prospective import resolve_verified_security_id
         from services.research.regime import analyze_regimes
 
-        candles = container.backfill_service.load_latest_candles(instrument=instrument, timeframe=timeframe, limit=250)
-        return analyze_regimes(candles, instrument=instrument, timeframe=timeframe)
+        inst = instrument.upper()
+        try:
+            sec_id, can_sym = resolve_verified_security_id(container.db, inst, timeframe, security_id)
+        except ValueError as exc:
+            msg = str(exc)
+            code = "CONTRACT_AMBIGUOUS" if "CONTRACT_AMBIGUOUS" in msg else "CONTRACT_UNVERIFIED"
+            raise HTTPException(status_code=422, detail={"code": code, "message": msg})
+
+        candles = container.backfill_service.load_latest_candles(
+            instrument=inst,
+            timeframe=timeframe,
+            limit=250,
+            security_id=sec_id,
+            canonical_symbol=can_sym,
+        )
+        if not candles:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "NO_CONTRACT_CANDLES", "message": f"No closed candles for {inst} {timeframe} security_id={sec_id}"},
+            )
+        if any(not c.security_id or c.security_id != sec_id for c in candles):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "CONTRACT_CONTAMINATION",
+                    "message": f"Missing or mixed contract identity in candle window for security_id={sec_id}",
+                },
+            )
+        rg = analyze_regimes(candles, instrument=inst, timeframe=timeframe)
+        return {
+            **rg,
+            "instrument": inst,
+            "timeframe": timeframe,
+            "security_id": sec_id,
+            "canonical_symbol": can_sym,
+            "feature_cutoff_at": candles[-1].timestamp.isoformat(),
+            "candles_analysed": len(candles),
+        }
 
     @app.get("/api/research/shadow/status")
     async def shadow_status(limit: int = 25, _u=Depends(get_current_user)):

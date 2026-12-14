@@ -78,6 +78,8 @@ def _seed_candles(db: Database, count: int = 160) -> list[Candle]:
                     low=px - 5.0,
                     close=px + 1.5,
                     volume=150 + i,
+                    security_id="576264",
+                    canonical_symbol="CRUDEOIL@2026-12-18",
                 )
             )
     return candles
@@ -191,6 +193,7 @@ def test_gate6_shadow_ledger_and_gate7_api(tmp_path):
         db,
         instrument="CRUDEOIL",
         timeframe="15m",
+        security_id="576264",
         regime="TREND_UP",
         direction="BUY",
         entry_price=candles[50].close,

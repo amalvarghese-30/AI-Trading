@@ -849,7 +849,9 @@ export function App() {
                         apiGet("/api/research/daily-report"),
                         apiGet("/api/research/jobs?limit=15"),
                         apiGet("/api/system/operations"),
-                        apiGet(`/api/research/regimes/current?instrument=${symbol}&timeframe=${timeframe}`),
+                        apiGet(`/api/research/regimes/current?instrument=${symbol}&timeframe=${timeframe}`).catch((err: any) => ({
+                          error: String(err?.message || "CONTRACT_AMBIGUOUS"),
+                        })),
                         apiGet(`/api/research/datasets/${symbol}/${timeframe}/manifest`),
                         apiGet("/api/research/shadow/status"),
                         apiGet("/api/research/shadow/readiness"),
@@ -937,8 +939,14 @@ export function App() {
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs mono">
                 <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
                   <div className="font-bold">CAUSAL REGIME ({regimeCur?.method_version || "causal-regime-v1"})</div>
-                  <div>Regime: <StatusBadge status={regimeCur?.current?.regime || "UNKNOWN"} /></div>
-                  <div style={{ color: "var(--text-secondary)" }}>Conf: {regimeCur?.current?.confidence ?? "--"} · Cutoff (IST): {regimeCur?.current?.timestamp_ist || "--"}</div>
+                  {regimeCur?.error ? (
+                    <div style={{ color: "var(--accent-red, #ef4444)" }}>Fail-closed: {regimeCur.error}</div>
+                  ) : (
+                    <>
+                      <div>Regime: <StatusBadge status={regimeCur?.current?.regime || "UNKNOWN"} /> · Contract: {regimeCur?.canonical_symbol || regimeCur?.security_id || "--"}</div>
+                      <div style={{ color: "var(--text-secondary)" }}>Conf: {regimeCur?.current?.confidence ?? "--"} · Bars: {regimeCur?.candles_analysed ?? regimeCur?.bars_analysed ?? 0} · Cutoff (IST): {regimeCur?.current?.timestamp_ist || "--"}</div>
+                    </>
+                  )}
                 </div>
                 <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
                   <div className="font-bold">DATASET MANIFEST</div>
@@ -948,7 +956,7 @@ export function App() {
                 <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
                   <div className="font-bold">SHADOW LEDGER (PAPER ONLY · HYPOTHETICAL)</div>
                   <div>Status: <StatusBadge status={shadowReady?.readiness_status || "COLLECTING"} /> · Raw: {shadowOut?.count ?? 0} · Non-Overlap: {shadowReady?.non_overlapping_outcomes ?? 0}</div>
-                  <div style={{ color: "var(--text-secondary)" }}>Sessions (IST): {shadowReady?.distinct_sessions_ist ?? 0} · Latest: {shadowOut?.decisions?.[0]?.decision_id || "none"} ({shadowOut?.decisions?.[0]?.status || "--"})</div>
+                  <div style={{ color: "var(--text-secondary)" }}>Sessions (IST): {shadowReady?.distinct_sessions_ist ?? 0} · Missing ID (Open): {shadowOut?.legacy_diagnostics?.open_missing_contract_id ?? 0} · Latest: {shadowOut?.decisions?.[0]?.decision_id || "none"} ({shadowOut?.decisions?.[0]?.status || "--"})</div>
                 </div>
               </div>
             )}
