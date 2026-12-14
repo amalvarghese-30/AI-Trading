@@ -43,6 +43,7 @@ export function App() {
   const [regimeCur, setRegimeCur] = useState<any>(null);
   const [manifestOut, setManifestOut] = useState<any>(null);
   const [shadowOut, setShadowOut] = useState<any>(null);
+  const [shadowReady, setShadowReady] = useState<any>(null);
   const [attrOut, setAttrOut] = useState<any>(null);
   const [stratCmp, setStratCmp] = useState<any>(null);
   const [mlEval, setMlEval] = useState<any>(null);
@@ -840,7 +841,7 @@ export function App() {
                   onClick={async () => {
                     setLoading(true);
                     try {
-                      const [cv, jb, rc, oc, dr, rj, so, rg, mf, sh] = await Promise.all([
+                      const [cv, jb, rc, oc, dr, rj, so, rg, mf, sh, sr] = await Promise.all([
                         apiGet("/api/history/coverage"),
                         apiGet("/api/history/jobs"),
                         apiGet("/api/recorder/status"),
@@ -851,6 +852,7 @@ export function App() {
                         apiGet(`/api/research/regimes/current?instrument=${symbol}&timeframe=${timeframe}`),
                         apiGet(`/api/research/datasets/${symbol}/${timeframe}/manifest`),
                         apiGet("/api/research/shadow/status"),
+                        apiGet("/api/research/shadow/readiness"),
                       ]);
                       setHistCoverage(cv);
                       setHistJobs(jb);
@@ -862,6 +864,7 @@ export function App() {
                       setRegimeCur(rg);
                       setManifestOut(mf);
                       setShadowOut(sh);
+                      setShadowReady(sr);
                     } finally { setLoading(false); }
                   }}
                   className="px-3 py-1.5 rounded text-xs font-bold border"
@@ -943,9 +946,9 @@ export function App() {
                   <div style={{ color: "var(--text-secondary)" }}>Bars: {manifestOut?.bar_count ?? 0} · Sessions (IST): {manifestOut?.trading_sessions_ist ?? 0} · {manifestOut?.continuous_series_status || "--"}</div>
                 </div>
                 <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
-                  <div className="font-bold">SHADOW LEDGER (PAPER ONLY)</div>
-                  <div>Recorded Decisions: {shadowOut?.count ?? 0}</div>
-                  <div style={{ color: "var(--text-secondary)" }}>Latest: {shadowOut?.decisions?.[0]?.decision_id || "none"} ({shadowOut?.decisions?.[0]?.status || "--"})</div>
+                  <div className="font-bold">SHADOW LEDGER (PAPER ONLY · HYPOTHETICAL)</div>
+                  <div>Status: <StatusBadge status={shadowReady?.readiness_status || "COLLECTING"} /> · Raw: {shadowOut?.count ?? 0} · Non-Overlap: {shadowReady?.non_overlapping_outcomes ?? 0}</div>
+                  <div style={{ color: "var(--text-secondary)" }}>Sessions (IST): {shadowReady?.distinct_sessions_ist ?? 0} · Latest: {shadowOut?.decisions?.[0]?.decision_id || "none"} ({shadowOut?.decisions?.[0]?.status || "--"})</div>
                 </div>
               </div>
             )}

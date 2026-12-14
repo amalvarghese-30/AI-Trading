@@ -710,7 +710,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/research/shadow/record")
     async def shadow_record(request: Request, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
-        from services.research.phase7_validation import record_shadow_decision
+        from services.research.phase8_prospective import record_idempotent_shadow_decision
         from services.research.regime import analyze_regimes
 
         body = await request.json()
@@ -721,16 +721,78 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=f"No closed candles for {inst} {tf}")
         rg = analyze_regimes(candles, instrument=inst, timeframe=tf)
         cur_rg = (rg.get("current") or {}).get("regime", "UNKNOWN_OR_INSUFFICIENT_DATA")
-        return record_shadow_decision(
+        return record_idempotent_shadow_decision(
             container.db,
             instrument=inst,
             timeframe=tf,
+            security_id=body.get("security_id"),
             regime=cur_rg,
             direction=str(body.get("direction", "NO_TRADE")),
             entry_price=candles[-1].close if str(body.get("direction", "NO_TRADE")).upper() in ("BUY", "SELL") else None,
             feature_cutoff_at=candles[-1].timestamp,
+            strategy_id=str(body.get("strategy_id", "ensemble")),
             no_trade_reason=body.get("no_trade_reason"),
         )
+
+    # ------------------------------------------------- Phase 8 Prospective & Multi-Expiry
+    @app.get("/api/research/contracts")
+    async def research_contracts(_u=Depends(get_current_user)):
+        from services.market_data.contract_calendar import CANONICAL_CONTRACTS
+
+        return {
+            "contracts": [
+                {
+                    "root": spec.root,
+                    "exchange": spec.exchange,
+                    "segment": spec.segment,
+                    "multiplier_barrels": spec.multiplier_barrels,
+                    "tick_size_inr": spec.tick_size_inr,
+                    "spec_version": spec.spec_version,
+                }
+                for spec in CANONICAL_CONTRACTS.values()
+            ]
+        }
+
+    @app.get("/api/research/datasets/coverage")
+    async def research_datasets_coverage(_u=Depends(get_current_user)):
+        from services.market_data.contract_calendar import multi_expiry_readiness_report
+
+        return {
+            "series": [
+                multi_expiry_readiness_report(container.db, "CRUDEOIL", "15m"),
+                multi_expiry_readiness_report(container.db, "CRUDEOILM", "15m"),
+                multi_expiry_readiness_report(container.db, "CRUDEOIL", "1h"),
+                multi_expiry_readiness_report(container.db, "CRUDEOIL", "1d"),
+            ]
+        }
+
+    @app.post("/api/research/hypotheses", status_code=201)
+    async def create_hypothesis(request: Request, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.research.phase8_prospective import register_hypothesis
+
+        body = await request.json()
+        return register_hypothesis(
+            container.db,
+            family=str(body.get("family", "default")),
+            title=str(body.get("title", "Untitled hypothesis")),
+            strategy_id=str(body.get("strategy_id", "trend_follower")),
+            instrument=str(body.get("instrument", "CRUDEOIL")),
+            timeframe=str(body.get("timeframe", "15m")),
+            primary_metric=str(body.get("primary_metric", "net_expectancy_inr")),
+            params=body.get("params") or {},
+        )
+
+    @app.get("/api/research/hypotheses")
+    async def get_hypotheses(limit: int = 50, _u=Depends(get_current_user)):
+        from services.research.phase8_prospective import list_hypotheses
+
+        return {"hypotheses": list_hypotheses(container.db, limit=min(limit, 100))}
+
+    @app.get("/api/research/shadow/readiness")
+    async def shadow_readiness(_u=Depends(get_current_user)):
+        from services.research.phase8_prospective import shadow_readiness_summary
+
+        return shadow_readiness_summary(container.db)
 
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket):

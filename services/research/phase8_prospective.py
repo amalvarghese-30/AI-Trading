@@ -1,0 +1,311 @@
+"""Phase 8: Prospective shadow engine, hypothesis registry, multi-expiry generalisation & robustness."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from typing import Any
+
+import numpy as np
+from sqlalchemy import func, select
+
+from packages.common import timeutil
+from packages.common.ids import new_id
+from packages.db.base import Database
+from packages.db.models import HypothesisRegistryRow, ShadowDecisionRow
+from packages.schemas.market import Candle
+from services.market_data.contract_calendar import get_contract_spec, multi_expiry_readiness_report
+from services.research.phase7_validation import (
+    run_agent_independence_study,
+    run_dependence_aware_ml_validation,
+    run_regime_strategy_validation,
+)
+from services.research.regime import REGIME_METHOD_VERSION, analyze_regimes, classify_regime_series
+from services.strategies.ml_baseline import LogisticDirectionModel, build_feature_matrix
+
+
+def _hash_dict(d: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+
+
+def record_idempotent_shadow_decision(
+    db: Database,
+    *,
+    instrument: str,
+    timeframe: str,
+    security_id: str | None = None,
+    regime: str,
+    direction: str,
+    entry_price: float | None,
+    feature_cutoff_at,
+    strategy_id: str = "ensemble",
+    policy_version: str = "shadow-v1",
+    no_trade_reason: str | None = None,
+    dataset_version: str | None = None,
+    risk_verdict: str = "NOT_EVALUATED",
+    horizon_bars: int = 4,
+    overlap_group_id: str | None = None,
+) -> dict[str, Any]:
+    """Gate 3: Persist an idempotent shadow decision (never invokes PaperBroker or live broker)."""
+
+    spec = get_contract_spec(instrument)
+    dkey = _hash_dict({
+        "instrument": spec.root,
+        "security_id": security_id or "",
+        "timeframe": timeframe,
+        "bar": feature_cutoff_at.isoformat(),
+        "strategy_id": strategy_id,
+        "policy_version": policy_version,
+    })
+    with db.session() as s:
+        existing = s.execute(select(ShadowDecisionRow).where(ShadowDecisionRow.decision_key == dkey)).scalar_one_or_none()
+        if existing is not None:
+            return {
+                "decision_id": existing.decision_id,
+                "decision_key": dkey,
+                "deduplicated": True,
+                "status": existing.status,
+                "direction": existing.direction,
+            }
+        did = new_id("shd")
+        now = timeutil.now_utc()
+        dir_up = direction.upper()
+        status = "OPEN" if dir_up in ("BUY", "SELL") and entry_price else "ABSTAINED"
+        row = ShadowDecisionRow(
+            decision_id=did,
+            decision_key=dkey,
+            instrument=spec.root,
+            security_id=security_id,
+            timeframe=timeframe,
+            dataset_version=dataset_version,
+            regime=regime,
+            regime_version=REGIME_METHOD_VERSION,
+            direction=dir_up,
+            entry_price=entry_price,
+            outcome_horizon_bars=horizon_bars,
+            overlap_group_id=overlap_group_id or dkey[:16],
+            cost_schedule_version="mcx-crude-2026-v1",
+            risk_verdict=risk_verdict,
+            no_trade_reason=no_trade_reason,
+            feature_cutoff_at=feature_cutoff_at,
+            created_at=now,
+            status=status,
+        )
+        s.add(row)
+        return {
+            "decision_id": did,
+            "decision_key": dkey,
+            "deduplicated": False,
+            "status": status,
+            "direction": dir_up,
+            "feature_cutoff_at": feature_cutoff_at.isoformat(),
+        }
+
+
+def shadow_readiness_summary(db: Database) -> dict[str, Any]:
+    """Gate 3: Compute raw vs non-overlapping shadow counts and readiness tier."""
+
+    with db.session() as s:
+        rows = s.execute(select(ShadowDecisionRow).order_by(ShadowDecisionRow.created_at.asc())).scalars().all()
+
+    total = len(rows)
+    abstained = sum(1 for r in rows if r.status == "ABSTAINED" or r.direction == "NO_TRADE")
+    reconciled = [r for r in rows if r.status == "RECONCILED"]
+    overlap_groups = {r.overlap_group_id or r.decision_id for r in reconciled}
+    sessions_ist = {timeutil.to_ist(r.feature_cutoff_at).date().isoformat() for r in rows}
+
+    n_sessions = len(sessions_ist)
+    n_non_overlap = len(overlap_groups)
+    if n_sessions >= 60 and n_non_overlap >= 100:
+        label = "EVALUATION_ELIGIBLE"
+    elif total >= 10:
+        label = "EXPLORATORY"
+    else:
+        label = "COLLECTING"
+
+    return {
+        "readiness_status": label,
+        "raw_decisions": total,
+        "abstained_or_no_trade": abstained,
+        "no_trade_rate": round(abstained / total, 4) if total else None,
+        "reconciled_outcomes": len(reconciled),
+        "non_overlapping_outcomes": n_non_overlap,
+        "distinct_sessions_ist": n_sessions,
+        "thresholds": {"min_sessions": 60, "min_non_overlapping_outcomes": 100},
+    }
+
+
+def register_hypothesis(
+    db: Database,
+    *,
+    family: str,
+    title: str,
+    strategy_id: str,
+    instrument: str = "CRUDEOIL",
+    timeframe: str = "15m",
+    primary_metric: str = "net_expectancy_inr",
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Gate 4: Pre-register an immutable hypothesis before evaluating outcomes."""
+
+    spec = get_contract_spec(instrument)
+    clean_p = dict(params or {})
+    chash = _hash_dict({
+        "family": family,
+        "strategy_id": strategy_id,
+        "instrument": spec.root,
+        "timeframe": timeframe,
+        "primary_metric": primary_metric,
+        "params": clean_p,
+    })
+    hid = new_id("hyp")
+    now = timeutil.now_utc()
+    with db.session() as s:
+        row = HypothesisRegistryRow(
+            hypothesis_id=hid,
+            family=family,
+            title=title[:500],
+            strategy_id=strategy_id,
+            instrument=spec.root,
+            timeframe=timeframe,
+            primary_metric=primary_metric,
+            cost_schedule_version="mcx-crude-2026-v1",
+            config_hash=chash,
+            params_json=clean_p,
+            status="REGISTERED",
+            created_at=now,
+        )
+        s.add(row)
+    return {"hypothesis_id": hid, "family": family, "config_hash": chash, "status": "REGISTERED"}
+
+
+def list_hypotheses(db: Database, *, limit: int = 50) -> list[dict[str, Any]]:
+    with db.session() as s:
+        rows = s.execute(select(HypothesisRegistryRow).order_by(HypothesisRegistryRow.created_at.desc()).limit(limit)).scalars().all()
+        return [
+            {
+                "hypothesis_id": r.hypothesis_id,
+                "family": r.family,
+                "title": r.title,
+                "strategy_id": r.strategy_id,
+                "instrument": r.instrument,
+                "timeframe": r.timeframe,
+                "primary_metric": r.primary_metric,
+                "cost_schedule_version": r.cost_schedule_version,
+                "config_hash": r.config_hash,
+                "status": r.status,
+                "result_summary": r.result_summary,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ]
+
+
+def holm_bonferroni_adjust(p_values: list[float]) -> list[float]:
+    """Holm-Bonferroni step-down adjusted p-values for family-wise error control."""
+
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(p_values), key=lambda x: x[1])
+    adj = [0.0] * m
+    prev = 0.0
+    for rank, (orig_idx, p) in enumerate(indexed):
+        val = min(1.0, max(prev, p * (m - rank)))
+        adj[orig_idx] = round(val, 6)
+        prev = val
+    return adj
+
+
+def run_strategy_generalisation(
+    db: Database,
+    candles: list[Candle],
+    *,
+    instrument: str = "CRUDEOIL",
+    timeframe: str = "15m",
+    hypothesis_id: str | None = None,
+) -> dict[str, Any]:
+    """Gate 4: Strategy generalisation check with explicit multi-expiry readiness gate."""
+
+    readiness = multi_expiry_readiness_report(db, instrument, timeframe)
+    distinct_exp = int(readiness.get("distinct_expiry_count") or 0)
+    val = run_regime_strategy_validation(candles, instrument=instrument, timeframe=timeframe, use_cost_model=True)
+    status = "UNSEEN_EXPIRY_VALIDATION_PENDING" if distinct_exp < 2 else "EXPLORATORY_ONLY"
+    out = {
+        **val,
+        "distinct_expiry_count": distinct_exp,
+        "multi_expiry_readiness_tier": readiness.get("multi_expiry_readiness_tier"),
+        "generalisation_status": status,
+        "hypothesis_id": hypothesis_id,
+    }
+    if hypothesis_id:
+        with db.session() as s:
+            hr = s.get(HypothesisRegistryRow, hypothesis_id)
+            if hr:
+                hr.status = "EVALUATED"
+                hr.result_summary = {"generalisation_status": status, "splits": val.get("splits"), "hypothesis_count": val.get("hypothesis_count")}
+    return out
+
+
+def run_regime_robustness_study(candles: list[Candle], *, instrument: str = "CRUDEOIL", timeframe: str = "15m") -> dict[str, Any]:
+    """Gate 5: Evaluate regime flicker rate, unknown coverage, and split-half drift."""
+
+    pts = classify_regime_series(candles)
+    n = len(pts)
+    if n < 60:
+        return {"instrument": instrument, "timeframe": timeframe, "status": "INSUFFICIENT_SAMPLE", "observations": n}
+    switches = sum(1 for i in range(1, n) if pts[i].regime != pts[i - 1].regime)
+    unknowns = sum(1 for p in pts if p.regime == "UNKNOWN_OR_INSUFFICIENT_DATA")
+    mid = n // 2
+    first_half = analyze_regimes(candles[:mid], instrument=instrument, timeframe=timeframe).get("distribution", {})
+    second_half = analyze_regimes(candles[mid:], instrument=instrument, timeframe=timeframe).get("distribution", {})
+    return {
+        "instrument": instrument.upper(),
+        "timeframe": timeframe,
+        "method_version": REGIME_METHOD_VERSION,
+        "observations": n,
+        "flicker_rate": round(switches / max(n - 1, 1), 4),
+        "unknown_coverage_pct": round((unknowns / n) * 100.0, 2),
+        "first_half_distribution": first_half,
+        "second_half_distribution": second_half,
+        "status": "EXPLORATORY_ONLY",
+    }
+
+
+def run_ml_generalisation_study(candles: list[Candle], *, instrument: str = "CRUDEOIL", timeframe: str = "15m") -> dict[str, Any]:
+    """Gate 7: Dependence-aware ML evaluation with block-size sensitivity (6, 12, 24)."""
+
+    base = run_dependence_aware_ml_validation(candles, instrument=instrument, timeframe=timeframe)
+    if base.get("model_status") == "INSUFFICIENT_DATA":
+        return base
+
+    # Block-size sensitivity across block lengths 6, 12, 24 on expanding folds
+    closed = sorted((c for c in candles if c.closed), key=lambda c: c.time_ms)
+    X, y, _ = build_feature_matrix(closed)
+    probs: list[float] = []
+    actuals: list[int] = []
+    for idx in range(15, len(X), 3):
+        mdl = LogisticDirectionModel()
+        mdl.fit(X[:idx], y[:idx])
+        probs.append(mdl.predict_one(X[idx]).prob_up)
+        actuals.append(int(y[idx]))
+    correct_arr = np.array([1.0 if (p >= 0.5) == bool(a) else 0.0 for p, a in zip(probs, actuals)], dtype=float)
+    total = len(correct_arr)
+    block_sensitivity = {}
+    for bsz in (6, 12, 24):
+        rng = np.random.default_rng(42)
+        n_blk = max(1, math.ceil(total / bsz))
+        max_st = max(1, total - bsz + 1)
+        boots = sorted(
+            float(np.mean(np.concatenate([correct_arr[s : s + bsz] for s in rng.integers(0, max_st, size=n_blk)])[:total]))
+            for _ in range(500)
+        )
+        block_sensitivity[f"block_{bsz}"] = [round(boots[int(0.025 * len(boots))], 4), round(boots[int(0.975 * len(boots))], 4)]
+
+    return {
+        **base,
+        "block_size_sensitivity_ci_95": block_sensitivity,
+        "bootstrap_replications": 500,
+        "governance_status": "RESEARCH_ONLY_NO_PROMOTION",
+    }

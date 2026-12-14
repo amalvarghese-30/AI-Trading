@@ -143,3 +143,116 @@ def build_dataset_manifest(db: Database, instrument: str, timeframe: str) -> dic
         "manifest_hash": mhash,
         "extracted_at": timeutil.now_utc().isoformat(),
     }
+
+
+def multi_expiry_readiness_report(db: Database, instrument: str = "CRUDEOIL", timeframe: str = "15m") -> dict[str, Any]:
+    """Gate 1: Evaluate multi-expiry contract coverage and readiness tier."""
+
+    mf = build_dataset_manifest(db, instrument, timeframe)
+    contracts = mf.get("contracts_observed") or {}
+    distinct_expiries = len(contracts)
+    sessions = int(mf.get("trading_sessions_ist") or 0)
+    if distinct_expiries == 0:
+        tier = "BLOCKED_BY_DATA_AVAILABILITY"
+    elif distinct_expiries == 1:
+        tier = "SINGLE_CONTRACT_EXPLORATION"
+    elif distinct_expiries == 2:
+        tier = "MULTI_EXPIRY_ACCUMULATING"
+    elif sessions >= 40 * distinct_expiries:
+        tier = "MULTI_EXPIRY_WALK_FORWARD_ELIGIBLE"
+    else:
+        tier = "MULTI_EXPIRY_EXPLORATION"
+    return {
+        **mf,
+        "distinct_expiry_count": distinct_expiries,
+        "multi_expiry_readiness_tier": tier,
+        "cross_expiry_generalisation_status": "ELIGIBLE" if distinct_expiries >= 3 else "BLOCKED_BY_DATA_AVAILABILITY",
+    }
+
+
+def build_continuous_series(
+    db: Database,
+    *,
+    instrument: str = "CRUDEOIL",
+    timeframe: str = "15m",
+    roll_days_before_expiry: int = 3,
+    adjustment_method: str = "UNADJUSTED_SPLICE",
+) -> dict[str, Any]:
+    """Gate 2: Deterministic calendar-roll continuous series builder (never alters raw bars)."""
+
+    spec = get_contract_spec(instrument)
+    policy_version = f"cal-roll-{roll_days_before_expiry}d-v1"
+    with db.session() as s:
+        rows = s.execute(
+            select(MarketCandle)
+            .where(MarketCandle.symbol == spec.root, MarketCandle.timeframe == timeframe, MarketCandle.closed.is_(True))
+            .order_by(MarketCandle.open_time.asc())
+        ).scalars().all()
+
+    distinct_contracts = sorted({f"{r.canonical_symbol}:{r.security_id}" for r in rows})
+    if len(distinct_contracts) <= 1:
+        return {
+            "instrument": spec.root,
+            "timeframe": timeframe,
+            "policy_version": policy_version,
+            "adjustment_method": adjustment_method,
+            "status": "SINGLE_EXPIRY_ONLY",
+            "contracts_observed": distinct_contracts,
+            "roll_events": [],
+            "bar_count": len(rows),
+            "note": "Only one active contract observed; no roll splice required or fabricated.",
+        }
+
+    # Group by (open_time) selecting earliest unexpired contract not within roll_days_before_expiry
+    by_ts: dict[datetime, list[MarketCandle]] = {}
+    for r in rows:
+        by_ts.setdefault(r.open_time, []).append(r)
+
+    spliced: list[dict[str, Any]] = []
+    roll_events: list[dict[str, Any]] = []
+    prev_cid: str | None = None
+    prev_close: float | None = None
+    cum_adj = 0.0
+
+    for ts in sorted(by_ts.keys()):
+        candidates = sorted(by_ts[ts], key=lambda x: x.canonical_symbol)
+        chosen = candidates[0]
+        for cand in candidates:
+            exp_str = cand.canonical_symbol.split("@")[-1][:10]
+            try:
+                exp_d = date.fromisoformat(exp_str)
+                days_to_exp = (exp_d - timeutil.to_ist(ts).date()).days
+                if days_to_exp > roll_days_before_expiry:
+                    chosen = cand
+                    break
+            except ValueError:
+                continue
+        cid = f"{chosen.canonical_symbol}:{chosen.security_id}"
+        if prev_cid is not None and cid != prev_cid and prev_close is not None:
+            gap = round(chosen.open - prev_close, 4)
+            if adjustment_method == "BACK_ADJUSTED":
+                cum_adj += gap
+            roll_events.append(
+                {
+                    "roll_at": ts.isoformat(),
+                    "from_contract": prev_cid,
+                    "to_contract": cid,
+                    "roll_gap_inr": gap,
+                    "policy_version": policy_version,
+                }
+            )
+        adj = cum_adj if adjustment_method == "BACK_ADJUSTED" else 0.0
+        spliced.append({"timestamp": ts.isoformat(), "contract": cid, "raw_close": chosen.close, "adjusted_close": round(chosen.close - adj, 4)})
+        prev_cid = cid
+        prev_close = chosen.close
+
+    return {
+        "instrument": spec.root,
+        "timeframe": timeframe,
+        "policy_version": policy_version,
+        "adjustment_method": adjustment_method,
+        "status": "DERIVED_MULTI_EXPIRY",
+        "contracts_observed": distinct_contracts,
+        "roll_events": roll_events,
+        "bar_count": len(spliced),
+    }
