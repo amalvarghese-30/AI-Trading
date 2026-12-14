@@ -18,10 +18,11 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("shadow_decisions", sa.Column("decision_key", sa.String(length=64), nullable=True))
-    op.add_column("shadow_decisions", sa.Column("security_id", sa.String(length=64), nullable=True))
-    op.add_column("shadow_decisions", sa.Column("overlap_group_id", sa.String(length=64), nullable=True))
-    op.create_unique_constraint("uq_shd_decision_key", "shadow_decisions", ["decision_key"])
+    with op.batch_alter_table("shadow_decisions") as batch_op:
+        batch_op.add_column(sa.Column("decision_key", sa.String(length=64), nullable=True))
+        batch_op.add_column(sa.Column("security_id", sa.String(length=64), nullable=True))
+        batch_op.add_column(sa.Column("overlap_group_id", sa.String(length=64), nullable=True))
+        batch_op.create_unique_constraint("uq_shd_decision_key", ["decision_key"])
 
     op.create_table(
         "hypothesis_registry",
@@ -46,7 +47,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("ix_hyp_family_created", table_name="hypothesis_registry")
     op.drop_table("hypothesis_registry")
-    op.drop_constraint("uq_shd_decision_key", "shadow_decisions", type_="unique")
-    op.drop_column("shadow_decisions", "overlap_group_id")
-    op.drop_column("shadow_decisions", "security_id")
-    op.drop_column("shadow_decisions", "decision_key")
+    with op.batch_alter_table("shadow_decisions") as batch_op:
+        batch_op.drop_constraint("uq_shd_decision_key", type_="unique")
+        batch_op.drop_column("overlap_group_id")
+        batch_op.drop_column("security_id")
+        batch_op.drop_column("decision_key")
