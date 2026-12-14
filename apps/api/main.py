@@ -390,6 +390,106 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def settings_summary(_u=Depends(get_current_user)):
         return container.settings.public_summary()
 
+    # ------------------------------------------------------------------ Phase 4 Historical Intelligence & Research Lab
+    @app.get("/api/history/coverage")
+    async def history_coverage(_u=Depends(get_current_user)):
+        return {"coverage": container.backfill_service.get_coverage() if container.backfill_service else []}
+
+    @app.get("/api/history/jobs")
+    async def history_jobs(_u=Depends(get_current_user)):
+        return {"jobs": container.backfill_service.list_jobs() if container.backfill_service else []}
+
+    @app.post("/api/history/backfill")
+    async def history_backfill(
+        instrument: str = "CRUDEOIL",
+        timeframe: str = "15m",
+        days_back: int = 60,
+        _u=Depends(require_role(Role.OWNER, Role.RESEARCHER)),
+    ):
+        return await container.backfill_service.run_backfill(
+            instrument=instrument,
+            timeframe=timeframe,
+            days_back=min(max(days_back, 1), 365),
+        )
+
+    @app.post("/api/history/jobs/{job_id}/resume")
+    async def history_backfill_resume(job_id: str, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        return await container.backfill_service.run_backfill(job_id=job_id)
+
+    @app.get("/api/recorder/status")
+    async def recorder_status(_u=Depends(get_current_user)):
+        return container.tick_recorder.status()
+
+    @app.post("/api/recorder/start")
+    async def recorder_start(_u=Depends(require_role(Role.OWNER))):
+        container.tick_recorder.enable()
+        return container.tick_recorder.status()
+
+    @app.post("/api/recorder/stop")
+    async def recorder_stop(_u=Depends(require_role(Role.OWNER))):
+        container.tick_recorder.disable()
+        return container.tick_recorder.status()
+
+    @app.get("/api/research/datasets")
+    async def research_datasets(_u=Depends(get_current_user)):
+        from sqlalchemy import desc, select
+        from packages.db.models import DatasetVersionRow
+
+        with container.db.session() as s:
+            rows = s.execute(select(DatasetVersionRow).order_by(desc(DatasetVersionRow.created_at)).limit(20)).scalars().all()
+            return {"datasets": [r.payload for r in rows if r.payload]}
+
+    @app.post("/api/research/datasets/build")
+    async def research_datasets_build(instrument: str = "CRUDEOIL", timeframe: str = "15m", _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.research.lab import build_versioned_dataset
+
+        candles = container.backfill_service.load_candles(instrument=instrument, timeframe=timeframe)
+        if not candles:
+            candles = (await container.market_port.history_candles(instrument, timeframe, limit=500)).candles
+        return build_versioned_dataset(container.db, candles, instrument=instrument, timeframe=timeframe)
+
+    @app.post("/api/agents/attribution/run")
+    async def agents_attribution_run(instrument: str = "CRUDEOIL", timeframe: str = "15m", _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.research.lab import run_agent_attribution
+
+        candles = container.backfill_service.load_candles(instrument=instrument, timeframe=timeframe)
+        if not candles:
+            candles = (await container.market_port.history_candles(instrument, timeframe, limit=500)).candles
+        mult = 100.0 if instrument.upper() == "CRUDEOIL" else 10.0
+        return run_agent_attribution(container.db, candles, instrument=instrument, timeframe=timeframe, contract_multiplier=mult)
+
+    @app.post("/api/strategies/compare")
+    async def strategies_compare(instrument: str = "CRUDEOIL", timeframe: str = "15m", use_cost_model: bool = True, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.research.lab import compare_strategies
+
+        candles = container.backfill_service.load_candles(instrument=instrument, timeframe=timeframe)
+        if not candles:
+            candles = (await container.market_port.history_candles(instrument, timeframe, limit=500)).candles
+        mult = 100.0 if instrument.upper() == "CRUDEOIL" else 10.0
+        return compare_strategies(candles, instrument=instrument, timeframe=timeframe, use_cost_model=use_cost_model, contract_multiplier=mult)
+
+    @app.post("/api/ml/evaluate")
+    async def ml_evaluate(instrument: str = "CRUDEOIL", timeframe: str = "15m", _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.strategies.ml_baseline import build_feature_matrix, evaluate_walk_forward
+
+        candles = container.backfill_service.load_candles(instrument=instrument, timeframe=timeframe)
+        if not candles:
+            candles = (await container.market_port.history_candles(instrument, timeframe, limit=500)).candles
+        closed = [c for c in candles if c.closed]
+        if len(closed) < 40:
+            return {"instrument": instrument, "timeframe": timeframe, "samples": len(closed), "model_status": "INSUFFICIENT_DATA"}
+        X, y, _ = build_feature_matrix(closed)
+        wf = evaluate_walk_forward(X, y) or {}
+        return {"instrument": instrument, "timeframe": timeframe, "total_bars": len(closed), **wf}
+
+    @app.post("/api/options/snapshot")
+    async def options_snapshot_save(root: str = "CRUDEOIL", _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.research.lab import save_options_snapshot
+
+        ch = await container.market_port.options_chain(root)
+        sid = save_options_snapshot(container.db, ch)
+        return {"snapshot_id": sid, "root": ch.root.value, "expiry": ch.expiry.isoformat(), "legs": len(ch.legs)}
+
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket):
         await websocket.accept()

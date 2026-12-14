@@ -52,12 +52,14 @@ class AppContainer:
     latest_scan: dict | None = None
     db: object | None = None
     repo: object | None = None
+    backfill_service: object | None = None
     _prev_options_total_oi: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def create(cls, settings: Settings | None = None) -> AppContainer:
         from packages.db.base import Database
         from packages.db.repository import AuditRepository
+        from services.market_data.backfill import HistoricalBackfillService
 
         cfg = settings or get_settings()
         db = Database(cfg)
@@ -65,6 +67,8 @@ class AppContainer:
             db.create_all()
         repo = AuditRepository(db)
         port = build_market_data_adapter(cfg)
+        resolver = ContractResolver(port)
+        backfill = HistoricalBackfillService(db, port, resolver)
         archive = NewsArchive()
         # Seed one verified public-domain fixture notice in fixture/synthetic mode only
         if cfg.market_data_mode in ("fixture", "synthetic"):
@@ -87,7 +91,7 @@ class AppContainer:
         return cls(
             settings=cfg,
             market_port=port,
-            contract_resolver=ContractResolver(port),
+            contract_resolver=resolver,
             provider_registry=ProviderCapabilityRegistry(port),
             tick_recorder=TickRecorder(cfg),
             news_archive=archive,
@@ -101,6 +105,7 @@ class AppContainer:
             latest_decision=restored.get("decision"),
             db=db,
             repo=repo,
+            backfill_service=backfill,
         )
 
     async def poll_news(self) -> int:

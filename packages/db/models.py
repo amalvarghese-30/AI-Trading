@@ -1259,3 +1259,102 @@ class FeatureSnapshotRow(Base):
     market_regime: Mapped[str | None] = mapped_column(MID, nullable=True)
     data_status: Mapped[str] = mapped_column(SHORT, default="HISTORICAL")
     computed_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc)
+
+
+class DataCollectionJobRow(Base):
+    """Resumable historical candle backfill job state."""
+
+    __tablename__ = "data_collection_jobs"
+    __table_args__ = (Index("ix_dcj_inst_tf", "instrument", "timeframe", "started_at"),)
+
+    job_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    instrument: Mapped[str] = mapped_column(SHORT, nullable=False)
+    contract_id: Mapped[str | None] = mapped_column(SHORT, nullable=True)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    requested_start: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    requested_end: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    actual_start: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    actual_end: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    cursor_end: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    records_received: Mapped[int] = mapped_column(Integer, default=0)
+    records_inserted: Mapped[int] = mapped_column(Integer, default=0)
+    records_updated: Mapped[int] = mapped_column(Integer, default=0)
+    duplicates_detected: Mapped[int] = mapped_column(Integer, default=0)
+    invalid_records: Mapped[int] = mapped_column(Integer, default=0)
+    missing_intervals: Mapped[int] = mapped_column(Integer, default=0)
+    source_provider: Mapped[str] = mapped_column(SHORT, default="mcx-live")
+    status: Mapped[str] = mapped_column(SHORT, default="QUEUED")
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+
+class OptionsChainSnapshotRow(Base):
+    """Timestamped MCX option chain snapshot (never retroactively fabricated)."""
+
+    __tablename__ = "options_chain_snapshots"
+    __table_args__ = (Index("ix_opt_snap_root_time", "root", "captured_at"),)
+
+    snapshot_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    root: Mapped[str] = mapped_column(SHORT, nullable=False)
+    expiry: Mapped[str] = mapped_column(String(16), nullable=False)
+    underlying_ltp: Mapped[float | None] = mapped_column(Float, nullable=True)
+    atm_strike: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pcr: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_pain_strike: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_call_oi: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_put_oi: Mapped[float | None] = mapped_column(Float, nullable=True)
+    iv_skew: Mapped[float | None] = mapped_column(Float, nullable=True)
+    data_status: Mapped[str] = mapped_column(SHORT, default="LIVE")
+    legs_payload: Mapped[list | None] = mapped_column(JSONColumn, nullable=True)
+    captured_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc)
+
+
+class DatasetVersionRow(Base):
+    """Reproducible point-in-time feature dataset version."""
+
+    __tablename__ = "dataset_versions"
+
+    dataset_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    instrument: Mapped[str] = mapped_column(SHORT, nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    feature_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    row_count: Mapped[int] = mapped_column(Integer, default=0)
+    start_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    end_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    data_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[dict | None] = mapped_column(JSONColumn, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc)
+
+
+class AgentAttributionRunRow(Base):
+    """Persisted 20-agent performance, correlation & leave-one-out attribution run."""
+
+    __tablename__ = "agent_attribution_runs"
+
+    run_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    dataset_id: Mapped[str | None] = mapped_column(ID, nullable=True)
+    instrument: Mapped[str] = mapped_column(SHORT, nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    sample_size: Mapped[int] = mapped_column(Integer, default=0)
+    payload: Mapped[dict | None] = mapped_column(JSONColumn, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc)
+
+
+class NewsMarketReactionRow(Base):
+    """Event-study market reaction over configurable post-event horizons."""
+
+    __tablename__ = "news_market_reactions"
+    __table_args__ = (Index("ix_nmr_event_horizon", "event_id", "horizon"),)
+
+    reaction_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    event_id: Mapped[str] = mapped_column(ID, nullable=False)
+    instrument: Mapped[str] = mapped_column(SHORT, nullable=False)
+    horizon: Mapped[str] = mapped_column(String(16), nullable=False)
+    initial_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    subsequent_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    return_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_favorable_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_adverse_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    regime: Mapped[str | None] = mapped_column(MID, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc)

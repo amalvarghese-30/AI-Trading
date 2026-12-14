@@ -3,7 +3,7 @@ import { apiGet, apiPost } from "./api";
 import { CandleChart } from "./components/CandleChart";
 import { StatusBadge } from "./components/StatusBadge";
 
-type ViewId = "terminal" | "options" | "agents" | "risk" | "quant";
+type ViewId = "terminal" | "options" | "agents" | "risk" | "quant" | "research_lab";
 
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
@@ -33,6 +33,12 @@ export function App() {
   const [results, setResults] = useState<any>(null);
   const [quantOut, setQuantOut] = useState<any>(null);
   const [b76Out, setB76Out] = useState<any>(null);
+  const [histCoverage, setHistCoverage] = useState<any>(null);
+  const [histJobs, setHistJobs] = useState<any>(null);
+  const [recStatus, setRecStatus] = useState<any>(null);
+  const [attrOut, setAttrOut] = useState<any>(null);
+  const [stratCmp, setStratCmp] = useState<any>(null);
+  const [mlEval, setMlEval] = useState<any>(null);
 
   // Simple Trade Ticket State
   const [tradeKind, setTradeKind] = useState<"FUT" | "CE" | "PE">("FUT");
@@ -266,6 +272,7 @@ export function App() {
             { id: "agents", label: "AI Agents & Flow" },
             { id: "risk", label: "Risk & Ledger" },
             { id: "quant", label: "Quant Lab" },
+            { id: "research_lab", label: "Research Lab" },
           ].map((t) => (
             <button key={t.id} onClick={() => setView(t.id as ViewId)} className="px-3 py-1 rounded text-xs font-semibold" style={view === t.id ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}>
               {t.label}
@@ -290,6 +297,7 @@ export function App() {
           { id: "agents", label: "AI Flow" },
           { id: "risk", label: "Risk & Orders" },
           { id: "quant", label: "Quant" },
+          { id: "research_lab", label: "Research Lab" },
         ].map((t) => (
           <button key={t.id} onClick={() => setView(t.id as ViewId)} className="px-2.5 py-1 rounded text-xs font-semibold whitespace-nowrap" style={view === t.id ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}>
             {t.label}
@@ -809,6 +817,178 @@ export function App() {
                 <pre className="overflow-x-auto mt-2">{JSON.stringify({ results, quantOut }, null, 2)}</pre>
               </details>
             </div>
+          </div>
+        )}
+
+        {/* PHASE 4: HISTORICAL INTELLIGENCE & STRATEGY RESEARCH LAB */}
+        {view === "research_lab" && (
+          <div className="space-y-4">
+            <div className="rounded-lg border p-4 flex flex-wrap items-center justify-between gap-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+              <div>
+                <h2 className="text-sm font-bold">Historical Intelligence &amp; Strategy Research Lab</h2>
+                <p className="text-xs" style={{ color: "var(--text-secondary)" }}>Backfill MCX history, evaluate 20-agent attribution, compare strategies under mcx-crude-2026-v1 costs, and run ML walk-forward validation.</p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={async () => {
+                    setLoading(true);
+                    try {
+                      const [cv, jb, rc] = await Promise.all([apiGet("/api/history/coverage"), apiGet("/api/history/jobs"), apiGet("/api/recorder/status")]);
+                      setHistCoverage(cv);
+                      setHistJobs(jb);
+                      setRecStatus(rc);
+                    } finally { setLoading(false); }
+                  }}
+                  className="px-3 py-1.5 rounded text-xs font-bold border"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  Refresh Coverage
+                </button>
+                <button
+                  onClick={async () => {
+                    setLoading(true);
+                    try {
+                      await apiPost(`/api/history/backfill?instrument=${symbol}&timeframe=15m&days_back=45`);
+                      const [cv, jb] = await Promise.all([apiGet("/api/history/coverage"), apiGet("/api/history/jobs")]);
+                      setHistCoverage(cv);
+                      setHistJobs(jb);
+                      setNotice(`Backfill completed for ${symbol} 15m`);
+                    } catch (e: any) { setError(e?.message || "Backfill failed"); }
+                    finally { setLoading(false); }
+                  }}
+                  className="px-3 py-1.5 rounded text-xs font-bold text-white"
+                  style={{ background: "var(--accent)" }}
+                >
+                  Backfill 45d (15m)
+                </button>
+                <button
+                  onClick={async () => {
+                    setLoading(true);
+                    try {
+                      const [at, sc, ml] = await Promise.all([
+                        apiPost(`/api/agents/attribution/run?instrument=${symbol}&timeframe=15m`),
+                        apiPost(`/api/strategies/compare?instrument=${symbol}&timeframe=15m`),
+                        apiPost(`/api/ml/evaluate?instrument=${symbol}&timeframe=15m`),
+                      ]);
+                      setAttrOut(at);
+                      setStratCmp(sc);
+                      setMlEval(ml);
+                    } catch (e: any) { setError(e?.message || "Research suite failed"); }
+                    finally { setLoading(false); }
+                  }}
+                  className="px-3 py-1.5 rounded text-xs font-bold text-white"
+                  style={{ background: "var(--up)" }}
+                >
+                  Run Full Attribution &amp; Compare
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs mono">
+              <div className="rounded-lg border p-4 space-y-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div className="font-bold">PAGE A: HISTORICAL DATA COVERAGE</div>
+                {(histCoverage?.coverage || []).length === 0 ? (
+                  <div style={{ color: "var(--text-secondary)" }}>Click "Refresh Coverage" or "Backfill 45d (15m)" to inspect stored candles.</div>
+                ) : (
+                  <div className="space-y-1">
+                    {histCoverage.coverage.map((c: any, idx: number) => (
+                      <div key={idx} className="flex justify-between border-b py-1" style={{ borderColor: "var(--border)" }}>
+                        <span>{c.instrument} {c.timeframe} ({c.candle_count} bars)</span>
+                        <StatusBadge status={c.target_2000_met ? "PASS" : "INSUFFICIENT"} />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div className="rounded-lg border p-4 space-y-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div className="font-bold">PAGE B: LIVE TICK RECORDER</div>
+                {recStatus ? (
+                  <div className="space-y-1">
+                    <div>Enabled: {String(recStatus.enabled)} · Recorded: {recStatus.recorded_count} · Files: {recStatus.files_count}</div>
+                    <div style={{ color: "var(--text-secondary)" }}>Disk: {recStatus.disk_bytes} bytes · Disconnects: {recStatus.disconnect_count}</div>
+                  </div>
+                ) : (
+                  <div style={{ color: "var(--text-secondary)" }}>Click "Refresh Coverage" to view recorder status.</div>
+                )}
+              </div>
+            </div>
+
+            {stratCmp?.strategies && (
+              <div className="rounded-lg border p-4 space-y-2 text-xs mono overflow-x-auto" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div className="font-bold">PAGE E: STRATEGY COMPARISON ({stratCmp.bars_evaluated} bars · Cost Schedule: {stratCmp.cost_schedule_version})</div>
+                <table className="w-full">
+                  <thead className="border-b" style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}>
+                    <tr>
+                      <th className="py-1.5 text-left">Strategy</th>
+                      <th className="py-1.5 text-right">Trades</th>
+                      <th className="py-1.5 text-right">Gross PnL</th>
+                      <th className="py-1.5 text-right">Costs</th>
+                      <th className="py-1.5 text-right">Net PnL</th>
+                      <th className="py-1.5 text-right">Win Rate</th>
+                      <th className="py-1.5 text-right">PF</th>
+                      <th className="py-1.5 text-right">Max DD</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {stratCmp.strategies.map((st: any) => (
+                      <tr key={st.strategy_id} className="border-b" style={{ borderColor: "var(--border)" }}>
+                        <td className="py-1.5 font-semibold">{st.strategy_id}</td>
+                        <td className="py-1.5 text-right">{st.trade_count}</td>
+                        <td className="py-1.5 text-right">₹{st.gross_pnl_inr}</td>
+                        <td className="py-1.5 text-right">₹{st.total_costs_inr}</td>
+                        <td className="py-1.5 text-right font-bold" style={{ color: (st.net_pnl_inr ?? 0) >= 0 ? "var(--up)" : "var(--down)" }}>₹{st.net_pnl_inr ?? "--"}</td>
+                        <td className="py-1.5 text-right">{st.win_rate != null ? `${(st.win_rate * 100).toFixed(1)}%` : "--"}</td>
+                        <td className="py-1.5 text-right">{st.profit_factor ?? "--"}</td>
+                        <td className="py-1.5 text-right">₹{st.max_drawdown_inr}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {attrOut?.leave_one_out && (
+              <div className="rounded-lg border p-4 space-y-2 text-xs mono overflow-x-auto" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div className="font-bold">PAGE D: 20-AGENT ATTRIBUTION ({attrOut.sample_size} bars · Baseline PnL: ₹{attrOut.baseline_ensemble_pnl_inr})</div>
+                <table className="w-full">
+                  <thead className="border-b" style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}>
+                    <tr>
+                      <th className="py-1.5 text-left">Agent</th>
+                      <th className="py-1.5 text-right">Inc. PnL</th>
+                      <th className="py-1.5 text-right">Changed Decisions</th>
+                      <th className="py-1.5 text-right">Classification</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {attrOut.leave_one_out.map((l: any) => (
+                      <tr key={l.agent_id} className="border-b" style={{ borderColor: "var(--border)" }}>
+                        <td className="py-1.5">{l.agent_id} ({l.slug})</td>
+                        <td className="py-1.5 text-right">₹{l.incremental_pnl_inr}</td>
+                        <td className="py-1.5 text-right">{l.changed_decisions}</td>
+                        <td className="py-1.5 text-right"><StatusBadge status={l.classification} /></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {mlEval && (
+              <div className="rounded-lg border p-4 text-xs mono flex flex-wrap gap-6" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div>
+                  <div style={{ color: "var(--text-secondary)" }}>PAGE F: ML MODEL LAB ({mlEval.total_bars ?? 0} bars)</div>
+                  <div className="mt-1"><StatusBadge status={mlEval.model_status || "NO_DEMONSTRATED_EDGE"} /></div>
+                </div>
+                <div>
+                  <div style={{ color: "var(--text-secondary)" }}>ACC / BALANCED / AUC</div>
+                  <div className="font-bold">{mlEval.accuracy != null ? `${(mlEval.accuracy * 100).toFixed(1)}%` : "--"} / {mlEval.balanced_accuracy != null ? `${(mlEval.balanced_accuracy * 100).toFixed(1)}%` : "--"} / {mlEval.roc_auc ?? "--"}</div>
+                </div>
+                <div>
+                  <div style={{ color: "var(--text-secondary)" }}>BRIER / LOG LOSS / OOS</div>
+                  <div className="font-bold">{mlEval.brier_score ?? "--"} / {mlEval.log_loss ?? "--"} / {mlEval.samples ?? 0}</div>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </main>
