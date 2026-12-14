@@ -77,6 +77,8 @@ def _seed_contract(db: Database, *, canonical_symbol: str, security_id: str, sta
                     low=px - 4.0,
                     close=px + 1.0,
                     volume=100 + i,
+                    security_id=security_id,
+                    canonical_symbol=canonical_symbol,
                 )
             )
     return candles

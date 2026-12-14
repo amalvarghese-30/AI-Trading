@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
-from datetime import timedelta
-from typing import Any
+import threading
+from datetime import datetime, timedelta
+from typing import Any, Callable
 
 import numpy as np
 from sqlalchemy import func, select
@@ -34,38 +36,69 @@ def _hash_dict(d: dict[str, Any]) -> str:
 _TF_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1h": 3600, "1d": 86400}
 
 
-def _resolve_verified_security_id(db: Database, instrument: str, timeframe: str, supplied_security_id: str | None) -> str:
-    """Validate or resolve security_id against stored MarketCandle or Contract metadata."""
+logger = logging.getLogger(__name__)
 
+
+def _resolve_verified_security_id(
+    db: Database,
+    instrument: str,
+    timeframe: str,
+    supplied_security_id: str | None,
+) -> tuple[str, str | None]:
+    """Validate or deterministically resolve security_id and canonical_symbol against stored metadata.
+
+    Fails closed if multiple contracts exist and security_id is omitted (never picks sorted[0]).
+    """
+
+    inst = instrument.upper()
     with db.session() as s:
-        candle_ids = {
-            r[0]
-            for r in s.execute(
-                select(MarketCandle.security_id)
-                .where(MarketCandle.symbol == instrument, MarketCandle.timeframe == timeframe)
-                .distinct()
-            ).all()
-            if r[0]
-        }
-        contract_ids = {
-            r[0]
-            for r in s.execute(
-                select(ContractRow.security_id).where(ContractRow.underlying_symbol == instrument).distinct()
-            ).all()
-            if r[0]
-        }
-    known_ids = candle_ids | contract_ids
-    if supplied_security_id:
-        if supplied_security_id.lower() in ("unknown", "none", "null", ""):
+        candle_rows = s.execute(
+            select(MarketCandle.security_id, MarketCandle.canonical_symbol)
+            .where(MarketCandle.symbol == inst, MarketCandle.timeframe == timeframe, MarketCandle.closed.is_(True))
+            .distinct()
+        ).all()
+        contract_rows = s.execute(
+            select(ContractRow.security_id, ContractRow.canonical_symbol)
+            .where(ContractRow.underlying_symbol == inst)
+            .distinct()
+        ).all()
+
+    known_map: dict[str, str | None] = {}
+    candle_ids: set[str] = set()
+    for sec_id, can_sym in candle_rows:
+        if sec_id:
+            candle_ids.add(sec_id)
+            known_map.setdefault(sec_id, can_sym)
+    contract_ids: set[str] = set()
+    for sec_id, can_sym in contract_rows:
+        if sec_id:
+            contract_ids.add(sec_id)
+            if can_sym:
+                known_map[sec_id] = can_sym
+            else:
+                known_map.setdefault(sec_id, None)
+
+    if supplied_security_id is not None:
+        cleaned = supplied_security_id.strip()
+        if cleaned.lower() in ("unknown", "none", "null", "placeholder", ""):
             raise ValueError("Invalid or placeholder security_id")
-        if known_ids and supplied_security_id not in known_ids:
-            raise ValueError(f"Unverified security_id '{supplied_security_id}' for {instrument}; known={sorted(known_ids)}")
-        if not known_ids:
-            raise ValueError(f"No verified contract metadata stored for {instrument} {timeframe}")
-        return supplied_security_id
-    if not known_ids:
-        raise ValueError(f"Missing security_id and no verified contract metadata stored for {instrument} {timeframe}")
-    return sorted(known_ids)[0]
+        if not known_map:
+            raise ValueError(f"No verified contract metadata stored for {inst} {timeframe}")
+        if cleaned not in known_map:
+            raise ValueError(f"Unverified security_id '{cleaned}' for {inst} {timeframe}; known={sorted(known_map)}")
+        return cleaned, known_map[cleaned]
+
+    if not known_map:
+        raise ValueError(f"Missing security_id and no verified contract metadata stored for {inst} {timeframe}")
+    if len(candle_ids) == 1:
+        only_id = next(iter(candle_ids))
+        return only_id, known_map[only_id]
+    if len(candle_ids) == 0 and len(contract_ids) == 1:
+        only_id = next(iter(contract_ids))
+        return only_id, known_map[only_id]
+    raise ValueError(
+        f"CONTRACT_AMBIGUOUS: multiple contracts exist for {inst} {timeframe} ({sorted(known_map)}); specify security_id explicitly"
+    )
 
 
 def record_idempotent_shadow_decision(
@@ -90,11 +123,10 @@ def record_idempotent_shadow_decision(
     """Gate 3: Persist an idempotent shadow decision (never invokes PaperBroker or live broker)."""
 
     spec = get_contract_spec(instrument)
-    verified_sec_id = (
-        _resolve_verified_security_id(db, spec.root, timeframe, security_id)
-        if require_verified_contract
-        else (security_id or "")
-    )
+    if require_verified_contract:
+        verified_sec_id, _ = _resolve_verified_security_id(db, spec.root, timeframe, security_id)
+    else:
+        verified_sec_id = security_id or ""
     dkey = _hash_dict({
         "instrument": spec.root,
         "security_id": verified_sec_id,
@@ -390,17 +422,40 @@ def run_ml_generalisation_study(candles: list[Candle], *, instrument: str = "CRU
 
 
 class ProspectiveShadowObserver:
-    """Owner-controlled scheduled shadow observer (disabled by default; never places orders)."""
+    """Owner-controlled scheduled shadow observer (disabled by default; never places orders).
 
-    def __init__(self, db: Database, backfill_service, *, enabled: bool = False, interval_seconds: int = 900) -> None:
+    Interval policy: `interval_seconds` (validated within 60..3600s) is measured from `last_attempt_at`
+    so transient failures, session-closed checks, or insufficient-candle checks do not create a
+    tight 60s retry loop. The first eligible call after startup/enablement runs immediately when
+    `last_attempt_at` is unset. Concurrent invocations are skipped non-blockingly via `threading.Lock`.
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        backfill_service,
+        *,
+        enabled: bool = False,
+        interval_seconds: int = 900,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if not (60 <= int(interval_seconds) <= 3600):
+            raise ValueError(f"interval_seconds must be between 60 and 3600, got {interval_seconds}")
         self._db = db
         self._backfill = backfill_service
         self._enabled = enabled
-        self._interval_seconds = interval_seconds
+        self._interval_seconds = int(interval_seconds)
+        self._clock = clock or timeutil.now_utc
+        self._lock = threading.Lock()
         self._observed_count = 0
         self._abstained_count = 0
-        self._last_observed_at: str | None = None
+        self._last_attempt_at: datetime | None = None
+        self._last_observed_at: datetime | None = None
+        self._last_outcome: str | None = None
+        self._last_skip_reason: str | None = None
         self._last_error: str | None = None
+        self._selected_security_id: str | None = None
+        self._selected_canonical_symbol: str | None = None
 
     @property
     def enabled(self) -> bool:
@@ -409,70 +464,160 @@ class ProspectiveShadowObserver:
     def start(self) -> None:
         self._enabled = True
         self._last_error = None
+        self._last_skip_reason = None
 
     def stop(self) -> None:
         self._enabled = False
+        self._last_outcome = "STOPPED"
+        self._last_skip_reason = "OBSERVER_DISABLED"
 
     def status(self) -> dict[str, Any]:
+        next_eligible = (
+            (self._last_attempt_at + timedelta(seconds=self._interval_seconds)).isoformat()
+            if self._last_attempt_at is not None
+            else None
+        )
         return {
             "enabled": self._enabled,
             "interval_seconds": self._interval_seconds,
             "observed_count": self._observed_count,
             "abstained_count": self._abstained_count,
-            "last_observed_at": self._last_observed_at,
+            "last_attempt_at": self._last_attempt_at.isoformat() if self._last_attempt_at else None,
+            "last_observed_at": self._last_observed_at.isoformat() if self._last_observed_at else None,
+            "next_eligible_at": next_eligible,
+            "last_outcome": self._last_outcome,
+            "last_skip_reason": self._last_skip_reason,
             "last_error": self._last_error,
+            "selected_security_id": self._selected_security_id,
+            "selected_canonical_symbol": self._selected_canonical_symbol,
         }
 
-    def observe_once(self, instrument: str = "CRUDEOIL", timeframe: str = "15m", *, force: bool = False) -> dict[str, Any] | None:
+    def observe_once(
+        self,
+        instrument: str = "CRUDEOIL",
+        timeframe: str = "15m",
+        *,
+        security_id: str | None = None,
+        force: bool = False,
+        respect_interval: bool = True,
+    ) -> dict[str, Any] | None:
         if not self._enabled and not force:
             return None
-        now = timeutil.now_utc()
-        in_session, session_reason = is_mcx_session_timestamp(now)
-        if not force and not in_session:
-            return {"status": "SKIPPED_SESSION_CLOSED", "reason": session_reason}
 
-        candles = self._backfill.load_candles(instrument=instrument, timeframe=timeframe, limit=120)
-        if len(candles) < 35:
-            self._last_error = "INSUFFICIENT_CANDLES"
-            return {"status": "ABSTAINED", "reason": "Insufficient closed candles (<35)"}
+        if not self._lock.acquire(blocking=False):
+            return {"status": "SKIPPED_CONCURRENT", "reason": "Observation already in progress"}
 
-        latest = candles[-1]
-        rg = analyze_regimes(candles, instrument=instrument, timeframe=timeframe)
-        cur_rg = (rg.get("current") or {}).get("regime", "UNKNOWN_OR_INSUFFICIENT_DATA")
-        fv = compute_features(candles, symbol=instrument)
-        ema9 = fv.values.get("ema_9")
-        ema20 = fv.values.get("ema_20")
-        slope = fv.values.get("ema_slope_20")
+        try:
+            now = self._clock()
+            if respect_interval and not force and self._last_attempt_at is not None:
+                elapsed = (now - self._last_attempt_at).total_seconds()
+                if elapsed < self._interval_seconds:
+                    next_eligible = (self._last_attempt_at + timedelta(seconds=self._interval_seconds)).isoformat()
+                    self._last_outcome = "SKIPPED_INTERVAL"
+                    self._last_skip_reason = f"Interval {self._interval_seconds}s not elapsed ({int(elapsed)}s)"
+                    return {
+                        "status": "SKIPPED_INTERVAL",
+                        "reason": self._last_skip_reason,
+                        "next_eligible_at": next_eligible,
+                    }
 
-        direction = "NO_TRADE"
-        reason: str | None = None
-        if cur_rg == "UNKNOWN_OR_INSUFFICIENT_DATA" or ema9 is None or ema20 is None or slope is None:
-            reason = "MISSING_FEATURES_OR_UNKNOWN_REGIME"
-        elif ema9 > ema20 and slope > 0:
-            direction = "BUY"
-        elif ema9 < ema20 and slope < 0:
-            direction = "SELL"
-        else:
-            reason = "NO_DIRECTIONAL_ALIGNMENT"
+            self._last_attempt_at = now
+            in_session, session_reason = is_mcx_session_timestamp(now)
+            if not force and not in_session:
+                self._last_outcome = "SKIPPED_SESSION_CLOSED"
+                self._last_skip_reason = session_reason
+                return {"status": "SKIPPED_SESSION_CLOSED", "reason": session_reason}
 
-        res = record_idempotent_shadow_decision(
-            self._db,
-            instrument=instrument,
-            timeframe=timeframe,
-            regime=cur_rg,
-            direction=direction,
-            entry_price=latest.close if direction in ("BUY", "SELL") else None,
-            feature_cutoff_at=latest.timestamp,
-            strategy_id="trend_follower",
-            policy_version="shadow-observer-v1",
-            no_trade_reason=reason,
-            risk_verdict="SHADOW_ONLY",
-            require_verified_contract=True,
-        )
-        if not res.get("deduplicated"):
-            self._observed_count += 1
-            if direction == "NO_TRADE":
-                self._abstained_count += 1
-        self._last_observed_at = now.isoformat()
-        self._last_error = None
-        return res
+            spec = get_contract_spec(instrument)
+            try:
+                sec_id, can_sym = _resolve_verified_security_id(self._db, spec.root, timeframe, security_id)
+            except ValueError as exc:
+                msg = str(exc)
+                code = "CONTRACT_AMBIGUOUS" if "CONTRACT_AMBIGUOUS" in msg else "CONTRACT_ERROR"
+                self._last_error = msg
+                self._last_outcome = code
+                self._last_skip_reason = code
+                return {"status": code, "reason": msg}
+
+            self._selected_security_id = sec_id
+            self._selected_canonical_symbol = can_sym
+
+            candles = self._backfill.load_latest_candles(
+                instrument=spec.root,
+                timeframe=timeframe,
+                limit=120,
+                security_id=sec_id,
+            )
+            if any(c.security_id != sec_id for c in candles):
+                self._last_error = f"Mixed contract candles detected for expected security_id={sec_id}"
+                self._last_outcome = "CONTRACT_CONTAMINATION"
+                self._last_skip_reason = "CONTRACT_CONTAMINATION"
+                return {"status": "CONTRACT_CONTAMINATION", "reason": self._last_error}
+
+            if len(candles) < 35:
+                self._last_error = "INSUFFICIENT_CANDLES"
+                self._last_outcome = "INSUFFICIENT_CANDLES"
+                self._last_skip_reason = "INSUFFICIENT_CANDLES"
+                return {
+                    "status": "INSUFFICIENT_CANDLES",
+                    "reason": "Insufficient closed candles (<35)",
+                    "security_id": sec_id,
+                    "canonical_symbol": can_sym,
+                }
+
+            latest = candles[-1]
+            rg = analyze_regimes(candles, instrument=spec.root, timeframe=timeframe)
+            cur_rg = (rg.get("current") or {}).get("regime", "UNKNOWN_OR_INSUFFICIENT_DATA")
+            fv = compute_features(candles, symbol=spec.root)
+            ema9 = fv.values.get("ema_9")
+            ema20 = fv.values.get("ema_20")
+            slope = fv.values.get("ema_slope_20")
+
+            direction = "NO_TRADE"
+            reason: str | None = None
+            if cur_rg == "UNKNOWN_OR_INSUFFICIENT_DATA" or ema9 is None or ema20 is None or slope is None:
+                reason = "MISSING_FEATURES_OR_UNKNOWN_REGIME"
+            elif ema9 > ema20 and slope > 0:
+                direction = "BUY"
+            elif ema9 < ema20 and slope < 0:
+                direction = "SELL"
+            else:
+                reason = "NO_DIRECTIONAL_ALIGNMENT"
+
+            res = record_idempotent_shadow_decision(
+                self._db,
+                instrument=spec.root,
+                timeframe=timeframe,
+                security_id=sec_id,
+                regime=cur_rg,
+                direction=direction,
+                entry_price=latest.close if direction in ("BUY", "SELL") else None,
+                feature_cutoff_at=latest.timestamp,
+                strategy_id="trend_follower",
+                policy_version="shadow-observer-v1",
+                no_trade_reason=reason,
+                risk_verdict="SHADOW_ONLY",
+                require_verified_contract=True,
+            )
+            if not res.get("deduplicated"):
+                self._observed_count += 1
+                if direction == "NO_TRADE":
+                    self._abstained_count += 1
+            self._last_observed_at = now
+            self._last_error = None
+            self._last_skip_reason = None
+            self._last_outcome = str(res.get("status", "RECORDED"))
+            return {
+                **res,
+                "canonical_symbol": can_sym,
+                "feature_cutoff_at": latest.timestamp.isoformat(),
+            }
+        except Exception as exc:
+            sanitized = f"{type(exc).__name__}: {str(exc)[:200]}"
+            logger.warning("ProspectiveShadowObserver error for %s %s: %s", instrument, timeframe, sanitized)
+            self._last_error = sanitized
+            self._last_outcome = "ERROR"
+            self._last_skip_reason = "TRANSIENT_ERROR"
+            return {"status": "ERROR", "reason": sanitized}
+        finally:
+            self._lock.release()

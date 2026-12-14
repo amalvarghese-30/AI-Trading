@@ -295,7 +295,7 @@ def record_shadow_decision(
 
 
 def reconcile_shadow_outcomes(db: Database, candles: list[Candle], *, horizon_bars: int = 4) -> dict[str, Any]:
-    """Attach observed post-decision outcomes ONLY from candles strictly after feature_cutoff_at."""
+    """Attach observed post-decision outcomes ONLY from same-contract closed candles strictly after feature_cutoff_at."""
 
     closed = sorted((c for c in candles if c.closed), key=lambda c: c.time_ms)
     reconciled = 0
@@ -303,7 +303,15 @@ def reconcile_shadow_outcomes(db: Database, candles: list[Candle], *, horizon_ba
         open_rows = s.execute(select(ShadowDecisionRow).where(ShadowDecisionRow.status == "OPEN")).scalars().all()
         for row in open_rows:
             spec = get_contract_spec(row.instrument)
-            future = [c for c in closed if c.timestamp > row.feature_cutoff_at]
+            if row.security_id:
+                future = [
+                    c for c in closed
+                    if c.timestamp > row.feature_cutoff_at
+                    and c.security_id == row.security_id
+                    and (not c.canonical_symbol or c.canonical_symbol.startswith(f"{spec.root}@") or c.canonical_symbol == spec.root)
+                ]
+            else:
+                future = [c for c in closed if c.timestamp > row.feature_cutoff_at]
             if len(future) < horizon_bars or row.entry_price is None:
                 continue
             exit_c = future[horizon_bars - 1]

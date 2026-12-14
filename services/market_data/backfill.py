@@ -281,14 +281,8 @@ class HistoricalBackfillService:
                 inserted += 1
         return inserted, dups
 
-    def load_candles(self, *, instrument: str = "CRUDEOIL", timeframe: str = "15m", limit: int = 5000) -> list[Candle]:
-        with self._db.session() as s:
-            rows = s.execute(
-                select(MarketCandle)
-                .where(MarketCandle.symbol == instrument.upper(), MarketCandle.timeframe == timeframe, MarketCandle.closed.is_(True))
-                .order_by(MarketCandle.open_time.asc())
-                .limit(limit)
-            ).scalars().all()
+    @staticmethod
+    def _rows_to_candles(rows: list[MarketCandle]) -> list[Candle]:
         out: list[Candle] = []
         for r in rows:
             ts = r.open_time.replace(tzinfo=timezone.utc) if r.open_time.tzinfo is None else r.open_time
@@ -304,9 +298,57 @@ class HistoricalBackfillService:
                     volume=r.volume,
                     open_interest=r.open_interest,
                     closed=r.closed,
+                    security_id=r.security_id,
+                    canonical_symbol=r.canonical_symbol,
                 )
             )
         return out
+
+    def load_candles(
+        self,
+        *,
+        instrument: str = "CRUDEOIL",
+        timeframe: str = "15m",
+        limit: int = 5000,
+        security_id: str | None = None,
+        canonical_symbol: str | None = None,
+    ) -> list[Candle]:
+        stmt = select(MarketCandle).where(
+            MarketCandle.symbol == instrument.upper(),
+            MarketCandle.timeframe == timeframe,
+            MarketCandle.closed.is_(True),
+        )
+        if security_id:
+            stmt = stmt.where(MarketCandle.security_id == security_id)
+        if canonical_symbol:
+            stmt = stmt.where(MarketCandle.canonical_symbol == canonical_symbol)
+        with self._db.session() as s:
+            rows = s.execute(stmt.order_by(MarketCandle.open_time.asc()).limit(limit)).scalars().all()
+        return self._rows_to_candles(rows)
+
+    def load_latest_candles(
+        self,
+        *,
+        instrument: str = "CRUDEOIL",
+        timeframe: str = "15m",
+        limit: int = 120,
+        security_id: str | None = None,
+        canonical_symbol: str | None = None,
+    ) -> list[Candle]:
+        """Return the newest `limit` closed candles in chronological ascending order."""
+
+        stmt = select(MarketCandle).where(
+            MarketCandle.symbol == instrument.upper(),
+            MarketCandle.timeframe == timeframe,
+            MarketCandle.closed.is_(True),
+        )
+        if security_id:
+            stmt = stmt.where(MarketCandle.security_id == security_id)
+        if canonical_symbol:
+            stmt = stmt.where(MarketCandle.canonical_symbol == canonical_symbol)
+        with self._db.session() as s:
+            rows = s.execute(stmt.order_by(MarketCandle.open_time.desc()).limit(limit)).scalars().all()
+        return self._rows_to_candles(list(reversed(rows)))
 
     def list_jobs(self, limit: int = 25) -> list[dict]:
         with self._db.session() as s:

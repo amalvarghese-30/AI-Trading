@@ -960,6 +960,9 @@ export function App() {
                   {sysOps && (
                     <div style={{ color: "var(--text-secondary)" }}>
                       Worker: <StatusBadge status={sysOps.worker?.worker_available ? "ONLINE" : "WORKER_UNAVAILABLE"} /> · DB: {sysOps.db_dialect} · Disk: {sysOps.disk?.used_pct}% ({sysOps.disk?.alert_level}) · Free: {sysOps.disk?.free_mb}MB
+                      {sysOps.shadow_observer && (
+                        <> · Observer: {sysOps.shadow_observer.enabled ? "ON" : "OFF"} ({sysOps.shadow_observer.interval_seconds}s · {sysOps.shadow_observer.selected_canonical_symbol || sysOps.shadow_observer.selected_security_id || "unassigned"} · {sysOps.shadow_observer.last_outcome || "IDLE"})</>
+                      )}
                     </div>
                   )}
                 </div>

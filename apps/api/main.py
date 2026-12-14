@@ -703,7 +703,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def regimes_current(instrument: str = "CRUDEOIL", timeframe: str = "15m", _u=Depends(get_current_user)):
         from services.research.regime import analyze_regimes
 
-        candles = container.backfill_service.load_candles(instrument=instrument, timeframe=timeframe, limit=250)
+        candles = container.backfill_service.load_latest_candles(instrument=instrument, timeframe=timeframe, limit=250)
         return analyze_regimes(candles, instrument=instrument, timeframe=timeframe)
 
     @app.get("/api/research/shadow/status")
@@ -714,15 +714,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/research/shadow/record")
     async def shadow_record(request: Request, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
-        from services.research.phase8_prospective import record_idempotent_shadow_decision
+        from services.research.phase8_prospective import _resolve_verified_security_id, record_idempotent_shadow_decision
         from services.research.regime import analyze_regimes
 
         body = await request.json()
         inst = str(body.get("instrument", "CRUDEOIL")).upper()
         tf = str(body.get("timeframe", "15m"))
-        candles = container.backfill_service.load_candles(instrument=inst, timeframe=tf, limit=120)
+        try:
+            sec_id, _ = _resolve_verified_security_id(container.db, inst, tf, body.get("security_id"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        candles = container.backfill_service.load_latest_candles(instrument=inst, timeframe=tf, limit=120, security_id=sec_id)
         if not candles:
-            raise HTTPException(status_code=422, detail=f"No closed candles for {inst} {tf}")
+            raise HTTPException(status_code=422, detail=f"No closed candles for {inst} {tf} security_id={sec_id}")
         rg = analyze_regimes(candles, instrument=inst, timeframe=tf)
         cur_rg = (rg.get("current") or {}).get("regime", "UNKNOWN_OR_INSUFFICIENT_DATA")
         try:
@@ -730,7 +734,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 container.db,
                 instrument=inst,
                 timeframe=tf,
-                security_id=body.get("security_id"),
+                security_id=sec_id,
                 regime=cur_rg,
                 direction=str(body.get("direction", "NO_TRADE")),
                 entry_price=candles[-1].close if str(body.get("direction", "NO_TRADE")).upper() in ("BUY", "SELL") else None,
