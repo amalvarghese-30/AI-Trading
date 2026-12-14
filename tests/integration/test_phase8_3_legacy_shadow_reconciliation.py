@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from apps.api.main import create_app
 from packages.common.settings import Settings, TradingMode
 from packages.db.base import Database
-from packages.db.models import ShadowDecisionRow
+from packages.db.models import MarketCandle, ShadowDecisionRow
 from packages.schemas.market import Candle
 from services.research.phase7_validation import get_shadow_summary, reconcile_shadow_outcomes, record_shadow_decision
 from services.research.phase8_prospective import record_idempotent_shadow_decision
@@ -58,16 +58,57 @@ def _candles(*, security_id: str, canonical_symbol: str, start: datetime, count:
     return out
 
 
+def _seed_verified_candle(db: Database, *, security_id: str, canonical_symbol: str, ts: datetime) -> None:
+    with db.session() as s:
+        s.add(
+            MarketCandle(
+                id=f"auth_{security_id}_{int(ts.timestamp())}",
+                symbol="CRUDEOIL",
+                canonical_symbol=canonical_symbol,
+                security_id=security_id,
+                timeframe="15m",
+                open_time=ts,
+                close_time=ts + timedelta(minutes=15),
+                open=6000.0,
+                high=6005.0,
+                low=5995.0,
+                close=6001.0,
+                volume=100,
+                closed=True,
+                locally_built=False,
+                data_status="HISTORICAL",
+                data_mode="live",
+                provider="test_fixture",
+            )
+        )
+
+
 def test_legacy_null_and_placeholder_security_ids_never_reconcile(tmp_path):
     db = Database(_settings(tmp_path))
     db.create_all()
     t0 = datetime(2026, 12, 14, 4, 0, tzinfo=timezone.utc)
 
-    # Legacy NULL security_id + empty/whitespace/placeholder IDs
-    d_null = record_shadow_decision(db, instrument="CRUDEOIL", timeframe="15m", regime="TREND_UP", direction="BUY", entry_price=6000.0, feature_cutoff_at=t0)
-    d_empty = record_shadow_decision(db, instrument="CRUDEOIL", timeframe="15m", security_id="", regime="TREND_UP", direction="BUY", entry_price=6000.0, feature_cutoff_at=t0)
-    d_ws = record_shadow_decision(db, instrument="CRUDEOIL", timeframe="15m", security_id="   ", regime="TREND_UP", direction="BUY", entry_price=6000.0, feature_cutoff_at=t0)
-    d_ph = record_shadow_decision(db, instrument="CRUDEOIL", timeframe="15m", security_id="unknown", regime="TREND_UP", direction="BUY", entry_price=6000.0, feature_cutoff_at=t0)
+    # Simulate pre-Phase-8 historical rows with NULL / empty / whitespace / placeholder IDs directly in DB
+    ids = ["leg_null", "leg_empty", "leg_ws", "leg_ph"]
+    with db.session() as s:
+        for did, sec in zip(ids, [None, "", "   ", "unknown"]):
+            s.add(
+                ShadowDecisionRow(
+                    decision_id=did,
+                    instrument="CRUDEOIL",
+                    security_id=sec,
+                    timeframe="15m",
+                    regime="TREND_UP",
+                    regime_version="causal-regime-v1",
+                    direction="BUY",
+                    entry_price=6000.0,
+                    cost_schedule_version="mcx-crude-2026-v1",
+                    risk_verdict="NOT_EVALUATED",
+                    feature_cutoff_at=t0,
+                    created_at=t0,
+                    status="OPEN",
+                )
+            )
 
     # Even with abundant future candles on another expiry, none of the legacy/placeholder rows may reconcile
     future_b = _candles(security_id="576999", canonical_symbol="CRUDEOIL@2027-01-19", start=t0, count=20, base_price=7000.0)
@@ -81,7 +122,7 @@ def test_legacy_null_and_placeholder_security_ids_never_reconcile(tmp_path):
 
     with db.session() as s:
         rows = s.query(ShadowDecisionRow).all()
-        assert {r.decision_id for r in rows} == {d_null["decision_id"], d_empty["decision_id"], d_ws["decision_id"], d_ph["decision_id"]}
+        assert {r.decision_id for r in rows} == set(ids)
         for r in rows:
             assert r.status == "OPEN"
             assert r.outcome_at is None
@@ -94,6 +135,7 @@ def test_verified_contract_reconciles_only_with_strictly_later_closed_same_contr
     db = Database(_settings(tmp_path))
     db.create_all()
     t0 = datetime(2026, 12, 14, 4, 0, tzinfo=timezone.utc)
+    _seed_verified_candle(db, security_id="576264", canonical_symbol="CRUDEOIL@2026-12-18", ts=t0)
 
     record_idempotent_shadow_decision(
         db,
@@ -157,8 +199,26 @@ def test_shadow_status_api_exposes_legacy_diagnostics(tmp_path):
     app = create_app(_settings(tmp_path))
     client = TestClient(app)
     t0 = datetime(2026, 12, 14, 4, 0, tzinfo=timezone.utc)
+    _seed_verified_candle(app.state.container.db, security_id="576264", canonical_symbol="CRUDEOIL@2026-12-18", ts=t0)
 
-    record_shadow_decision(db=app.state.container.db, instrument="CRUDEOIL", timeframe="15m", regime="TREND_UP", direction="BUY", entry_price=6000.0, feature_cutoff_at=t0)
+    with app.state.container.db.session() as s:
+        s.add(
+            ShadowDecisionRow(
+                decision_id="leg_null_diag",
+                instrument="CRUDEOIL",
+                security_id=None,
+                timeframe="15m",
+                regime="TREND_UP",
+                regime_version="causal-regime-v1",
+                direction="BUY",
+                entry_price=6000.0,
+                cost_schedule_version="mcx-crude-2026-v1",
+                risk_verdict="NOT_EVALUATED",
+                feature_cutoff_at=t0,
+                created_at=t0,
+                status="OPEN",
+            )
+        )
     record_shadow_decision(db=app.state.container.db, instrument="CRUDEOIL", timeframe="15m", security_id="576264", regime="TREND_UP", direction="BUY", entry_price=6000.0, feature_cutoff_at=t0)
 
     r = client.get("/api/research/shadow/status")
@@ -166,4 +226,5 @@ def test_shadow_status_api_exposes_legacy_diagnostics(tmp_path):
     body = r.json()
     assert body["legacy_diagnostics"]["open_missing_contract_id"] == 1
     assert body["legacy_diagnostics"]["open_with_verified_contract"] == 1
+    assert body["legacy_diagnostics"]["open_unverified_contract_id"] == 0
     assert get_shadow_summary(app.state.container.db)["count"] == 2

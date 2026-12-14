@@ -956,7 +956,7 @@ export function App() {
                 <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
                   <div className="font-bold">SHADOW LEDGER (PAPER ONLY · HYPOTHETICAL)</div>
                   <div>Status: <StatusBadge status={shadowReady?.readiness_status || "COLLECTING"} /> · Raw: {shadowOut?.count ?? 0} · Non-Overlap: {shadowReady?.non_overlapping_outcomes ?? 0}</div>
-                  <div style={{ color: "var(--text-secondary)" }}>Sessions (IST): {shadowReady?.distinct_sessions_ist ?? 0} · Missing ID (Open): {shadowOut?.legacy_diagnostics?.open_missing_contract_id ?? 0} · Latest: {shadowOut?.decisions?.[0]?.decision_id || "none"} ({shadowOut?.decisions?.[0]?.status || "--"})</div>
+                  <div style={{ color: "var(--text-secondary)" }}>Sessions (IST): {shadowReady?.distinct_sessions_ist ?? 0} · Verified Open: {shadowOut?.legacy_diagnostics?.open_with_verified_contract ?? 0} · Missing ID: {shadowOut?.legacy_diagnostics?.open_missing_contract_id ?? 0} · Unverified ID: {shadowOut?.legacy_diagnostics?.open_unverified_contract_id ?? 0} · Latest: {shadowOut?.decisions?.[0]?.decision_id || "none"} ({shadowOut?.decisions?.[0]?.status || "--"})</div>
                 </div>
               </div>
             )}

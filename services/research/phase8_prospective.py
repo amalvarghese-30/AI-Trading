@@ -20,6 +20,7 @@ from packages.db.models import Contract as ContractRow, HypothesisRegistryRow, M
 from packages.schemas.market import Candle
 from services.feature_engine.indicators import compute_features
 from services.market_data.contract_calendar import get_contract_spec, is_mcx_session_timestamp, multi_expiry_readiness_report
+from services.research.contract_identity import resolve_verified_security_id
 from services.research.phase7_validation import (
     run_agent_independence_study,
     run_dependence_aware_ml_validation,
@@ -37,68 +38,6 @@ _TF_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "10m": 600, "15m": 900, "30m": 18
 
 
 logger = logging.getLogger(__name__)
-
-
-def resolve_verified_security_id(
-    db: Database,
-    instrument: str,
-    timeframe: str,
-    supplied_security_id: str | None,
-) -> tuple[str, str | None]:
-    """Validate or deterministically resolve security_id and canonical_symbol against stored metadata.
-
-    Fails closed if multiple contracts exist and security_id is omitted (never picks sorted[0]).
-    """
-
-    inst = instrument.upper()
-    with db.session() as s:
-        candle_rows = s.execute(
-            select(MarketCandle.security_id, MarketCandle.canonical_symbol)
-            .where(MarketCandle.symbol == inst, MarketCandle.timeframe == timeframe, MarketCandle.closed.is_(True))
-            .distinct()
-        ).all()
-        contract_rows = s.execute(
-            select(ContractRow.security_id, ContractRow.canonical_symbol)
-            .where(ContractRow.underlying_symbol == inst)
-            .distinct()
-        ).all()
-
-    known_map: dict[str, str | None] = {}
-    candle_ids: set[str] = set()
-    for sec_id, can_sym in candle_rows:
-        if sec_id:
-            candle_ids.add(sec_id)
-            known_map.setdefault(sec_id, can_sym)
-    contract_ids: set[str] = set()
-    for sec_id, can_sym in contract_rows:
-        if sec_id:
-            contract_ids.add(sec_id)
-            if can_sym:
-                known_map[sec_id] = can_sym
-            else:
-                known_map.setdefault(sec_id, None)
-
-    if supplied_security_id is not None:
-        cleaned = supplied_security_id.strip()
-        if cleaned.lower() in ("unknown", "none", "null", "placeholder", ""):
-            raise ValueError("Invalid or placeholder security_id")
-        if not known_map:
-            raise ValueError(f"No verified contract metadata stored for {inst} {timeframe}")
-        if cleaned not in known_map:
-            raise ValueError(f"Unverified security_id '{cleaned}' for {inst} {timeframe}; known={sorted(known_map)}")
-        return cleaned, known_map[cleaned]
-
-    if not known_map:
-        raise ValueError(f"Missing security_id and no verified contract metadata stored for {inst} {timeframe}")
-    if len(candle_ids) == 1:
-        only_id = next(iter(candle_ids))
-        return only_id, known_map[only_id]
-    if len(candle_ids) == 0 and len(contract_ids) == 1:
-        only_id = next(iter(contract_ids))
-        return only_id, known_map[only_id]
-    raise ValueError(
-        f"CONTRACT_AMBIGUOUS: multiple contracts exist for {inst} {timeframe} ({sorted(known_map)}); specify security_id explicitly"
-    )
 
 
 _resolve_verified_security_id = resolve_verified_security_id
