@@ -113,6 +113,7 @@ def test_gate3_idempotent_shadow_and_readiness(tmp_path):
     db = Database(s)
     db.create_all()
     ts = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
+    _seed_contract(db, canonical_symbol="CRUDEOIL@2026-12-18", security_id="576264", start=ts - timedelta(minutes=30), count=3)
 
     first = record_idempotent_shadow_decision(
         db,
@@ -190,3 +191,148 @@ def test_phase8_api_routes(tmp_path):
     assert j1.status_code == 202
     j2 = client.post("/api/research/jobs", json={"job_type": "strategy_generalisation_evaluation", "instrument": "CRUDEOIL", "timeframe": "15m"})
     assert j2.status_code == 202
+
+
+def test_phase8_1_shadow_overlap_and_contract_validation(tmp_path):
+    import pytest
+    from services.research.phase7_validation import reconcile_shadow_outcomes
+
+    s = _settings(tmp_path)
+    db = Database(s)
+    db.create_all()
+
+    t0 = datetime(2026, 12, 14, 4, 0, tzinfo=timezone.utc)
+    c1 = _seed_contract(db, canonical_symbol="CRUDEOIL@2026-12-18", security_id="576264", start=t0, count=12, offset=0.0)
+    c2 = _seed_contract(db, canonical_symbol="CRUDEOIL@2027-01-19", security_id="576999", start=t0 + timedelta(hours=3), count=6, offset=50.0)
+
+    # Unverified or missing security_id must be rejected when require_verified_contract=True
+    with pytest.raises(ValueError):
+        record_idempotent_shadow_decision(
+            db,
+            instrument="CRUDEOIL",
+            timeframe="15m",
+            security_id="999999",
+            regime="TRENDING_UP",
+            direction="BUY",
+            entry_price=6000.0,
+            feature_cutoff_at=t0,
+        )
+
+    # Record 4 consecutive 15m decisions with horizon_bars=4 (60-minute horizon) -> all 4 overlap!
+    for i in range(4):
+        record_idempotent_shadow_decision(
+            db,
+            instrument="CRUDEOIL",
+            timeframe="15m",
+            security_id="576264",
+            regime="TRENDING_UP",
+            direction="BUY",
+            entry_price=6000.0 + i,
+            feature_cutoff_at=t0 + timedelta(minutes=15 * i),
+            horizon_bars=4,
+        )
+
+    # Record 5th decision at t0 + 60m (non-overlapping with t0's 4-bar window)
+    record_idempotent_shadow_decision(
+        db,
+        instrument="CRUDEOIL",
+        timeframe="15m",
+        security_id="576264",
+        regime="TRENDING_UP",
+        direction="BUY",
+        entry_price=6004.0,
+        feature_cutoff_at=t0 + timedelta(minutes=60),
+        horizon_bars=4,
+    )
+
+    # Record an ABSTAINED decision as well
+    record_idempotent_shadow_decision(
+        db,
+        instrument="CRUDEOIL",
+        timeframe="15m",
+        security_id="576264",
+        regime="RANGE_BOUND",
+        direction="NO_TRADE",
+        entry_price=None,
+        feature_cutoff_at=t0 + timedelta(minutes=75),
+        no_trade_reason="Range bound abstention",
+        horizon_bars=4,
+    )
+
+    # Record a decision on second contract
+    record_idempotent_shadow_decision(
+        db,
+        instrument="CRUDEOIL",
+        timeframe="15m",
+        security_id="576999",
+        regime="TRENDING_UP",
+        direction="SELL",
+        entry_price=6050.0,
+        feature_cutoff_at=t0 + timedelta(hours=3),
+        horizon_bars=4,
+    )
+
+    # Reconcile outcomes strictly from candles after feature_cutoff_at
+    reconcile_shadow_outcomes(db, c1 + c2, horizon_bars=4)
+
+    rd = shadow_readiness_summary(db)
+    assert rd["raw_decisions"] == 7
+    assert rd["abstained_or_no_trade"] == 1
+    assert rd["reconciled_outcomes"] == 6
+    # 576264 has 2 non-overlapping windows (t0 and t0+60m); 576999 has 1 -> total 3
+    assert rd["non_overlapping_outcomes"] == 3
+    assert rd["distinct_sessions_ist"] >= 1
+    assert rd["sessions_with_reconciled_outcomes"] >= 1
+    assert rd["thresholds"]["min_sessions"] == 60
+    assert rd["thresholds"]["min_non_overlapping_outcomes"] == 100
+    assert rd["readiness_status"] == "COLLECTING"
+
+
+def test_phase8_1_prospective_shadow_observer(tmp_path):
+    from packages.db.models import OrderRow
+
+    s = _settings(tmp_path)
+    assert s.shadow_observer_enabled is False
+    app = create_app(s)
+    client = TestClient(app)
+
+    st0 = client.get("/api/research/shadow/observer/status")
+    assert st0.status_code == 200
+    assert st0.json()["enabled"] is False
+
+    ops = client.get("/api/system/operations")
+    assert ops.status_code == 200
+    assert "shadow_observer" in ops.json()
+    assert ops.json()["shadow_observer"]["enabled"] is False
+
+    # Seed 60 candles so observer can classify regime & record decision
+    container = app.state.container
+    t0 = datetime(2026, 12, 14, 4, 0, tzinfo=timezone.utc)
+    _seed_contract(container.db, canonical_symbol="CRUDEOIL@2026-12-18", security_id="576264", start=t0, count=60)
+
+    # Unverified security_id via API returns 422
+    bad = client.post("/api/research/shadow/record", json={"instrument": "CRUDEOIL", "timeframe": "15m", "security_id": "invalid_sec"})
+    assert bad.status_code == 422
+
+    # Start observer explicitly
+    st1 = client.post("/api/research/shadow/observer/start")
+    assert st1.status_code == 200
+    assert st1.json()["enabled"] is True
+
+    r1 = container.shadow_observer.observe_once("CRUDEOIL", force=True)
+    assert r1["status"] in ("OPEN", "ABSTAINED")
+    assert r1["deduplicated"] is False
+    assert r1["security_id"] == "576264"
+
+    # Running again on the same closed bar deduplicates idempotently
+    r2 = container.shadow_observer.observe_once("CRUDEOIL", force=True)
+    assert r2["status"] in ("OPEN", "ABSTAINED")
+    assert r2["deduplicated"] is True
+
+    # PaperBroker must never be invoked by the shadow observer
+    with container.db.session() as ses:
+        assert ses.query(OrderRow).count() == 0
+
+    st2 = client.post("/api/research/shadow/observer/stop")
+    assert st2.status_code == 200
+    assert st2.json()["enabled"] is False

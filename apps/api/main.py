@@ -50,16 +50,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async def _auto_loop():
             while True:
                 try:
-                    await container.poll_news()
-                    await container.run_research_cycle(container.settings.default_instrument)
+                    if container.settings.paper_auto_execute:
+                        await container.poll_news()
+                        await container.run_research_cycle(container.settings.default_instrument)
                     if container.options_collector.enabled:
                         await container.options_collector.collect_once(container.settings.default_instrument)
+                    if container.shadow_observer and container.shadow_observer.enabled:
+                        container.shadow_observer.observe_once(container.settings.default_instrument)
                 except Exception as exc:
                     import logging
                     logging.getLogger(__name__).warning("Background auto-loop error: %s", exc)
                 await asyncio.sleep(60.0)
 
-        if container.settings.app_env != "test" and container.settings.paper_auto_execute:
+        if container.settings.app_env != "test":
             bg_task = asyncio.create_task(_auto_loop())
 
         yield
@@ -683,6 +686,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "worker": get_worker_status(container.db),
             "tick_recorder": container.tick_recorder.status(),
             "options_collector": container.options_collector.status(),
+            "shadow_observer": container.shadow_observer.status() if container.shadow_observer else {"enabled": False},
         }
 
     # ------------------------------------------------- Phase 7 Research Endpoints
@@ -721,18 +725,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=422, detail=f"No closed candles for {inst} {tf}")
         rg = analyze_regimes(candles, instrument=inst, timeframe=tf)
         cur_rg = (rg.get("current") or {}).get("regime", "UNKNOWN_OR_INSUFFICIENT_DATA")
-        return record_idempotent_shadow_decision(
-            container.db,
-            instrument=inst,
-            timeframe=tf,
-            security_id=body.get("security_id"),
-            regime=cur_rg,
-            direction=str(body.get("direction", "NO_TRADE")),
-            entry_price=candles[-1].close if str(body.get("direction", "NO_TRADE")).upper() in ("BUY", "SELL") else None,
-            feature_cutoff_at=candles[-1].timestamp,
-            strategy_id=str(body.get("strategy_id", "ensemble")),
-            no_trade_reason=body.get("no_trade_reason"),
-        )
+        try:
+            return record_idempotent_shadow_decision(
+                container.db,
+                instrument=inst,
+                timeframe=tf,
+                security_id=body.get("security_id"),
+                regime=cur_rg,
+                direction=str(body.get("direction", "NO_TRADE")),
+                entry_price=candles[-1].close if str(body.get("direction", "NO_TRADE")).upper() in ("BUY", "SELL") else None,
+                feature_cutoff_at=candles[-1].timestamp,
+                strategy_id=str(body.get("strategy_id", "ensemble")),
+                no_trade_reason=body.get("no_trade_reason"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/research/shadow/observer/status")
+    async def shadow_observer_status(_u=Depends(get_current_user)):
+        return container.shadow_observer.status()
+
+    @app.post("/api/research/shadow/observer/start")
+    async def shadow_observer_start(_u=Depends(require_role(Role.OWNER))):
+        container.shadow_observer.start()
+        return container.shadow_observer.status()
+
+    @app.post("/api/research/shadow/observer/stop")
+    async def shadow_observer_stop(_u=Depends(require_role(Role.OWNER))):
+        container.shadow_observer.stop()
+        return container.shadow_observer.status()
 
     # ------------------------------------------------- Phase 8 Prospective & Multi-Expiry
     @app.get("/api/research/contracts")

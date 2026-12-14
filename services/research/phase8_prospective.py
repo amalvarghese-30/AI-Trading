@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from datetime import timedelta
 from typing import Any
 
 import numpy as np
@@ -13,9 +14,10 @@ from sqlalchemy import func, select
 from packages.common import timeutil
 from packages.common.ids import new_id
 from packages.db.base import Database
-from packages.db.models import HypothesisRegistryRow, ShadowDecisionRow
+from packages.db.models import Contract as ContractRow, HypothesisRegistryRow, MarketCandle, ShadowDecisionRow
 from packages.schemas.market import Candle
-from services.market_data.contract_calendar import get_contract_spec, multi_expiry_readiness_report
+from services.feature_engine.indicators import compute_features
+from services.market_data.contract_calendar import get_contract_spec, is_mcx_session_timestamp, multi_expiry_readiness_report
 from services.research.phase7_validation import (
     run_agent_independence_study,
     run_dependence_aware_ml_validation,
@@ -27,6 +29,43 @@ from services.strategies.ml_baseline import LogisticDirectionModel, build_featur
 
 def _hash_dict(d: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+
+
+_TF_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1h": 3600, "1d": 86400}
+
+
+def _resolve_verified_security_id(db: Database, instrument: str, timeframe: str, supplied_security_id: str | None) -> str:
+    """Validate or resolve security_id against stored MarketCandle or Contract metadata."""
+
+    with db.session() as s:
+        candle_ids = {
+            r[0]
+            for r in s.execute(
+                select(MarketCandle.security_id)
+                .where(MarketCandle.symbol == instrument, MarketCandle.timeframe == timeframe)
+                .distinct()
+            ).all()
+            if r[0]
+        }
+        contract_ids = {
+            r[0]
+            for r in s.execute(
+                select(ContractRow.security_id).where(ContractRow.underlying_symbol == instrument).distinct()
+            ).all()
+            if r[0]
+        }
+    known_ids = candle_ids | contract_ids
+    if supplied_security_id:
+        if supplied_security_id.lower() in ("unknown", "none", "null", ""):
+            raise ValueError("Invalid or placeholder security_id")
+        if known_ids and supplied_security_id not in known_ids:
+            raise ValueError(f"Unverified security_id '{supplied_security_id}' for {instrument}; known={sorted(known_ids)}")
+        if not known_ids:
+            raise ValueError(f"No verified contract metadata stored for {instrument} {timeframe}")
+        return supplied_security_id
+    if not known_ids:
+        raise ValueError(f"Missing security_id and no verified contract metadata stored for {instrument} {timeframe}")
+    return sorted(known_ids)[0]
 
 
 def record_idempotent_shadow_decision(
@@ -46,24 +85,43 @@ def record_idempotent_shadow_decision(
     risk_verdict: str = "NOT_EVALUATED",
     horizon_bars: int = 4,
     overlap_group_id: str | None = None,
+    require_verified_contract: bool = True,
 ) -> dict[str, Any]:
     """Gate 3: Persist an idempotent shadow decision (never invokes PaperBroker or live broker)."""
 
     spec = get_contract_spec(instrument)
+    verified_sec_id = (
+        _resolve_verified_security_id(db, spec.root, timeframe, security_id)
+        if require_verified_contract
+        else (security_id or "")
+    )
     dkey = _hash_dict({
         "instrument": spec.root,
-        "security_id": security_id or "",
+        "security_id": verified_sec_id,
         "timeframe": timeframe,
         "bar": feature_cutoff_at.isoformat(),
         "strategy_id": strategy_id,
         "policy_version": policy_version,
     })
+    tf_sec = _TF_SECONDS.get(timeframe, 900)
+    horizon_sec = max(1, horizon_bars) * tf_sec
+    bucket_idx = int(feature_cutoff_at.timestamp() // horizon_sec)
+    default_overlap_group = _hash_dict({
+        "instrument": spec.root,
+        "security_id": verified_sec_id,
+        "strategy_id": strategy_id,
+        "timeframe": timeframe,
+        "policy_version": policy_version,
+        "bucket": bucket_idx,
+    })[:16]
+
     with db.session() as s:
         existing = s.execute(select(ShadowDecisionRow).where(ShadowDecisionRow.decision_key == dkey)).scalar_one_or_none()
         if existing is not None:
             return {
                 "decision_id": existing.decision_id,
                 "decision_key": dkey,
+                "security_id": existing.security_id,
                 "deduplicated": True,
                 "status": existing.status,
                 "direction": existing.direction,
@@ -76,7 +134,7 @@ def record_idempotent_shadow_decision(
             decision_id=did,
             decision_key=dkey,
             instrument=spec.root,
-            security_id=security_id,
+            security_id=verified_sec_id or None,
             timeframe=timeframe,
             dataset_version=dataset_version,
             regime=regime,
@@ -84,7 +142,7 @@ def record_idempotent_shadow_decision(
             direction=dir_up,
             entry_price=entry_price,
             outcome_horizon_bars=horizon_bars,
-            overlap_group_id=overlap_group_id or dkey[:16],
+            overlap_group_id=overlap_group_id or default_overlap_group,
             cost_schedule_version="mcx-crude-2026-v1",
             risk_verdict=risk_verdict,
             no_trade_reason=no_trade_reason,
@@ -96,6 +154,8 @@ def record_idempotent_shadow_decision(
         return {
             "decision_id": did,
             "decision_key": dkey,
+            "security_id": verified_sec_id or None,
+            "overlap_group_id": row.overlap_group_id,
             "deduplicated": False,
             "status": status,
             "direction": dir_up,
@@ -104,20 +164,37 @@ def record_idempotent_shadow_decision(
 
 
 def shadow_readiness_summary(db: Database) -> dict[str, Any]:
-    """Gate 3: Compute raw vs non-overlapping shadow counts and readiness tier."""
+    """Gate 3: Compute raw vs horizon-aware non-overlapping shadow counts and readiness tier."""
 
     with db.session() as s:
-        rows = s.execute(select(ShadowDecisionRow).order_by(ShadowDecisionRow.created_at.asc())).scalars().all()
+        rows = s.execute(select(ShadowDecisionRow).order_by(ShadowDecisionRow.feature_cutoff_at.asc())).scalars().all()
 
     total = len(rows)
     abstained = sum(1 for r in rows if r.status == "ABSTAINED" or r.direction == "NO_TRADE")
     reconciled = [r for r in rows if r.status == "RECONCILED"]
-    overlap_groups = {r.overlap_group_id or r.decision_id for r in reconciled}
-    sessions_ist = {timeutil.to_ist(r.feature_cutoff_at).date().isoformat() for r in rows}
 
-    n_sessions = len(sessions_ist)
-    n_non_overlap = len(overlap_groups)
-    if n_sessions >= 60 and n_non_overlap >= 100:
+    # Deterministic greedy non-overlapping selection per (instrument, security_id, timeframe)
+    independent_count = 0
+    by_stream: dict[tuple[str, str, str], list[ShadowDecisionRow]] = {}
+    for r in reconciled:
+        by_stream.setdefault((r.instrument, r.security_id or "", r.timeframe), []).append(r)
+
+    for (_inst, _sec, tf), group in by_stream.items():
+        group.sort(key=lambda x: x.feature_cutoff_at)
+        tf_sec = _TF_SECONDS.get(tf, 900)
+        next_free_at = None
+        for r in group:
+            if next_free_at is not None and r.feature_cutoff_at < next_free_at:
+                continue
+            independent_count += 1
+            h_bars = r.outcome_horizon_bars or 4
+            next_free_at = r.outcome_at if r.outcome_at else (r.feature_cutoff_at + timedelta(seconds=h_bars * tf_sec))
+
+    sessions_all = {timeutil.to_ist(r.feature_cutoff_at).date().isoformat() for r in rows}
+    sessions_reconciled = {timeutil.to_ist(r.feature_cutoff_at).date().isoformat() for r in reconciled}
+
+    n_sessions = len(sessions_all)
+    if n_sessions >= 60 and independent_count >= 100:
         label = "EVALUATION_ELIGIBLE"
     elif total >= 10:
         label = "EXPLORATORY"
@@ -130,8 +207,9 @@ def shadow_readiness_summary(db: Database) -> dict[str, Any]:
         "abstained_or_no_trade": abstained,
         "no_trade_rate": round(abstained / total, 4) if total else None,
         "reconciled_outcomes": len(reconciled),
-        "non_overlapping_outcomes": n_non_overlap,
+        "non_overlapping_outcomes": independent_count,
         "distinct_sessions_ist": n_sessions,
+        "sessions_with_reconciled_outcomes": len(sessions_reconciled),
         "thresholds": {"min_sessions": 60, "min_non_overlapping_outcomes": 100},
     }
 
@@ -309,3 +387,92 @@ def run_ml_generalisation_study(candles: list[Candle], *, instrument: str = "CRU
         "bootstrap_replications": 500,
         "governance_status": "RESEARCH_ONLY_NO_PROMOTION",
     }
+
+
+class ProspectiveShadowObserver:
+    """Owner-controlled scheduled shadow observer (disabled by default; never places orders)."""
+
+    def __init__(self, db: Database, backfill_service, *, enabled: bool = False, interval_seconds: int = 900) -> None:
+        self._db = db
+        self._backfill = backfill_service
+        self._enabled = enabled
+        self._interval_seconds = interval_seconds
+        self._observed_count = 0
+        self._abstained_count = 0
+        self._last_observed_at: str | None = None
+        self._last_error: str | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    def start(self) -> None:
+        self._enabled = True
+        self._last_error = None
+
+    def stop(self) -> None:
+        self._enabled = False
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": self._enabled,
+            "interval_seconds": self._interval_seconds,
+            "observed_count": self._observed_count,
+            "abstained_count": self._abstained_count,
+            "last_observed_at": self._last_observed_at,
+            "last_error": self._last_error,
+        }
+
+    def observe_once(self, instrument: str = "CRUDEOIL", timeframe: str = "15m", *, force: bool = False) -> dict[str, Any] | None:
+        if not self._enabled and not force:
+            return None
+        now = timeutil.now_utc()
+        in_session, session_reason = is_mcx_session_timestamp(now)
+        if not force and not in_session:
+            return {"status": "SKIPPED_SESSION_CLOSED", "reason": session_reason}
+
+        candles = self._backfill.load_candles(instrument=instrument, timeframe=timeframe, limit=120)
+        if len(candles) < 35:
+            self._last_error = "INSUFFICIENT_CANDLES"
+            return {"status": "ABSTAINED", "reason": "Insufficient closed candles (<35)"}
+
+        latest = candles[-1]
+        rg = analyze_regimes(candles, instrument=instrument, timeframe=timeframe)
+        cur_rg = (rg.get("current") or {}).get("regime", "UNKNOWN_OR_INSUFFICIENT_DATA")
+        fv = compute_features(candles, symbol=instrument)
+        ema9 = fv.values.get("ema_9")
+        ema20 = fv.values.get("ema_20")
+        slope = fv.values.get("ema_slope_20")
+
+        direction = "NO_TRADE"
+        reason: str | None = None
+        if cur_rg == "UNKNOWN_OR_INSUFFICIENT_DATA" or ema9 is None or ema20 is None or slope is None:
+            reason = "MISSING_FEATURES_OR_UNKNOWN_REGIME"
+        elif ema9 > ema20 and slope > 0:
+            direction = "BUY"
+        elif ema9 < ema20 and slope < 0:
+            direction = "SELL"
+        else:
+            reason = "NO_DIRECTIONAL_ALIGNMENT"
+
+        res = record_idempotent_shadow_decision(
+            self._db,
+            instrument=instrument,
+            timeframe=timeframe,
+            regime=cur_rg,
+            direction=direction,
+            entry_price=latest.close if direction in ("BUY", "SELL") else None,
+            feature_cutoff_at=latest.timestamp,
+            strategy_id="trend_follower",
+            policy_version="shadow-observer-v1",
+            no_trade_reason=reason,
+            risk_verdict="SHADOW_ONLY",
+            require_verified_contract=True,
+        )
+        if not res.get("deduplicated"):
+            self._observed_count += 1
+            if direction == "NO_TRADE":
+                self._abstained_count += 1
+        self._last_observed_at = now.isoformat()
+        self._last_error = None
+        return res
