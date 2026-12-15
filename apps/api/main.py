@@ -699,6 +699,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
+    @app.get("/api/research/datasets/{instrument}/{timeframe}/multi-expiry-readiness")
+    async def dataset_multi_expiry_readiness(instrument: str, timeframe: str = "15m", _u=Depends(get_current_user)):
+        from services.market_data.contract_calendar import evaluate_multi_expiry_readiness
+
+        try:
+            return evaluate_multi_expiry_readiness(container.db, instrument, timeframe)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
     @app.get("/api/research/regimes/current")
     async def regimes_current(
         instrument: str = "CRUDEOIL",
