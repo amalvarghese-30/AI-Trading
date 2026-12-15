@@ -41,7 +41,7 @@ jobs:
           python-version: "3.12"
       - name: Install PostgreSQL 16 client tools
         run: |
-          if ! pg_dump --version 2>/dev/null | grep -q " 16\."; then
+          if [ ! -x /usr/lib/postgresql/16/bin/pg_dump ]; then
             sudo apt-get update
             sudo apt-get install -y curl ca-certificates gnupg lsb-release
             sudo install -d /usr/share/postgresql-common/pgdg
@@ -50,9 +50,10 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y postgresql-client-16
           fi
-          pg_dump --version
-          pg_restore --version
-          psql --version
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/pg_dump --version
+          /usr/lib/postgresql/16/bin/pg_restore --version
+          /usr/lib/postgresql/16/bin/psql --version
       - run: pip install -e ".[dev,postgres]"
       - name: Run mandatory PostgreSQL 16 migration & backup/restore suite
         env:
