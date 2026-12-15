@@ -182,10 +182,13 @@ def evaluate_multi_expiry_readiness(
     min_bars_per_contract: int = 30,
     min_sessions_per_contract: int = 2,
 ) -> dict[str, Any]:
-    """Phase 8.5: Deterministic read-only multi-expiry readiness & data-inventory evaluator."""
+    """Phase 8.5 / 8.5.1: Deterministic read-only multi-expiry readiness & data-inventory evaluator."""
 
     from packages.db.models import Contract as ContractRow
-    from services.research.contract_identity import is_placeholder_security_id, load_authoritative_contract_index
+    from services.research.contract_identity import is_placeholder_security_id
+
+    if min_bars_per_contract <= 0 or min_sessions_per_contract <= 0:
+        raise ValueError("min_bars_per_contract and min_sessions_per_contract must be positive integers")
 
     spec = get_contract_spec(instrument)
     tf_sec = _TF_SECONDS_CAL.get(timeframe, 900)
@@ -203,21 +206,23 @@ def evaluate_multi_expiry_readiness(
             s.execute(select(ContractRow).where(ContractRow.underlying_symbol == spec.root)).scalars().all()
         )
 
-    index = load_authoritative_contract_index(db, {(spec.root, timeframe)})
-    entry = index.get((spec.root, timeframe), {})
-    conflicts: dict[str, list[str]] = entry.get("conflicts", {})
     contracts_by_sec: dict[str, ContractRow] = {c.security_id: c for c in contract_rows if c.security_id}
+    auth_canonicals: dict[str, set[str]] = {}
+    for c in contract_rows:
+        if c.security_id and c.canonical_symbol:
+            auth_canonicals.setdefault(c.security_id, set()).add(c.canonical_symbol)
 
     missing_identity_bars = 0
     fixture_bars = 0
     providers: dict[str, int] = {}
     data_modes: dict[str, int] = {}
     data_statuses: dict[str, int] = {}
-    seen_ts_by_sec: dict[str, set[int]] = {}
-    prev_ts_by_sec: dict[str, int] = {}
+    seen_ts_by_stream: dict[tuple[str, str], set[int]] = {}
+    modes_by_sec_ts: dict[tuple[str, int], set[str]] = {}
+    prev_ts_by_stream: dict[tuple[str, str], int] = {}
     duplicate_candles = 0
-    out_of_order = 0
     gap_count = 0
+    live_gap_count = 0
     per_sec: dict[str, dict[str, Any]] = {}
 
     for r in rows:
@@ -227,7 +232,8 @@ def evaluate_multi_expiry_readiness(
         providers[prov] = providers.get(prov, 0) + 1
         data_modes[mode] = data_modes.get(mode, 0) + 1
         data_statuses[dstat] = data_statuses.get(dstat, 0) + 1
-        if prov in _FIXTURE_PROVIDERS or mode == "fixture":
+        is_fixture = prov in _FIXTURE_PROVIDERS or mode == "fixture"
+        if is_fixture:
             fixture_bars += 1
 
         if is_placeholder_security_id(r.security_id):
@@ -236,27 +242,34 @@ def evaluate_multi_expiry_readiness(
 
         sec_id = r.security_id.strip()
         ts_sec = int(r.open_time.timestamp())
-        seen = seen_ts_by_sec.setdefault(sec_id, set())
+        stream_key = (sec_id, mode)
+
+        seen = seen_ts_by_stream.setdefault(stream_key, set())
         if ts_sec in seen:
             duplicate_candles += 1
         else:
             seen.add(ts_sec)
+        modes_by_sec_ts.setdefault((sec_id, ts_sec), set()).add(mode)
 
-        prev = prev_ts_by_sec.get(sec_id)
-        if prev is not None:
-            if ts_sec <= prev:
-                out_of_order += 1
-            elif tf_sec < 86400 and (ts_sec - prev) > tf_sec and (ts_sec - prev) <= 6 * 3600:
-                gap_count += max(0, int((ts_sec - prev) // tf_sec) - 1)
-        prev_ts_by_sec[sec_id] = ts_sec
+        prev = prev_ts_by_stream.get(stream_key)
+        if prev is not None and tf_sec < 86400 and (ts_sec - prev) > tf_sec and (ts_sec - prev) <= 6 * 3600:
+            bars_missing = max(0, int((ts_sec - prev) // tf_sec) - 1)
+            gap_count += bars_missing
+            if not is_fixture:
+                live_gap_count += bars_missing
+        prev_ts_by_stream[stream_key] = ts_sec
 
         bucket = per_sec.setdefault(
             sec_id,
             {
                 "security_id": sec_id,
                 "canonical_symbols": set(),
+                "real_canonical_symbols": set(),
                 "bar_count": 0,
+                "real_bar_count": 0,
+                "fixture_bar_count": 0,
                 "sessions_ist": set(),
+                "real_sessions_ist": set(),
                 "earliest_utc": r.open_time,
                 "latest_utc": r.open_time,
                 "is_fixture_only": True,
@@ -264,28 +277,39 @@ def evaluate_multi_expiry_readiness(
         )
         if r.canonical_symbol:
             bucket["canonical_symbols"].add(r.canonical_symbol)
+            if not is_fixture:
+                bucket["real_canonical_symbols"].add(r.canonical_symbol)
+                auth_canonicals.setdefault(sec_id, set()).add(r.canonical_symbol)
         bucket["bar_count"] += 1
-        bucket["sessions_ist"].add(timeutil.to_ist(r.open_time).date().isoformat())
+        sess_date = timeutil.to_ist(r.open_time).date().isoformat()
+        bucket["sessions_ist"].add(sess_date)
+        if is_fixture:
+            bucket["fixture_bar_count"] += 1
+        else:
+            bucket["real_bar_count"] += 1
+            bucket["real_sessions_ist"].add(sess_date)
+            bucket["is_fixture_only"] = False
         if r.open_time < bucket["earliest_utc"]:
             bucket["earliest_utc"] = r.open_time
         if r.open_time > bucket["latest_utc"]:
             bucket["latest_utc"] = r.open_time
-        if prov not in _FIXTURE_PROVIDERS and mode != "fixture":
-            bucket["is_fixture_only"] = False
 
-    real_contracts = [b for b in per_sec.values() if not b["is_fixture_only"]]
+    cross_mode_overlaps = sum(1 for modes in modes_by_sec_ts.values() if len(modes) > 1)
+    conflicts = {sid: sorted(syms) for sid, syms in auth_canonicals.items() if len(syms) > 1}
+
+    real_contracts = [b for b in per_sec.values() if b["real_bar_count"] > 0]
     missing_contract_meta = [b["security_id"] for b in real_contracts if b["security_id"] not in contracts_by_sec]
     qualified_contracts = [
         b
         for b in real_contracts
         if b["security_id"] in contracts_by_sec
-        and b["bar_count"] >= min_bars_per_contract
-        and len(b["sessions_ist"]) >= min_sessions_per_contract
+        and b["real_bar_count"] >= min_bars_per_contract
+        and len(b["real_sessions_ist"]) >= min_sessions_per_contract
     ]
 
     if conflicts:
         state = "CONTRACT_IDENTITY_CONFLICT"
-        reason = f"Conflicting canonical symbols detected: {conflicts}"
+        reason = f"Conflicting canonical symbols detected in authoritative metadata: {conflicts}"
     elif not rows or len(real_contracts) < 2:
         state = "BLOCKED_BY_DATA_AVAILABILITY"
         if fixture_bars > 0 and len(per_sec) >= 2 and len(real_contracts) < 2:
@@ -298,8 +322,8 @@ def evaluate_multi_expiry_readiness(
     elif len(qualified_contracts) < 2:
         state = "INSUFFICIENT_MULTI_EXPIRY_HISTORY"
         reason = (
-            f"Only {len(qualified_contracts)} contract(s) meet minimum {min_bars_per_contract} bars "
-            f"and {min_sessions_per_contract} IST sessions"
+            f"Only {len(qualified_contracts)} contract(s) meet minimum {min_bars_per_contract} non-fixture bars "
+            f"and {min_sessions_per_contract} non-fixture IST sessions"
         )
     else:
         state = "READY_FOR_RESEARCH_VALIDATION"
@@ -313,14 +337,19 @@ def evaluate_multi_expiry_readiness(
         "evaluated_at": timeutil.now_utc().isoformat(),
         "inventory": {
             "total_bars": len(rows),
+            "real_bars": len(rows) - fixture_bars,
             "fixture_bars": fixture_bars,
             "missing_identity_bars": missing_identity_bars,
             "distinct_candle_security_ids": len(per_sec),
             "distinct_real_security_ids": len(real_contracts),
             "contract_metadata_rows": len(contract_rows),
             "duplicate_candles": duplicate_candles,
-            "out_of_order_timestamps": out_of_order,
+            "cross_mode_timestamp_overlaps": cross_mode_overlaps,
+            "out_of_order_timestamps": None,
+            "ordering_status": "NOT_MEASURABLE_FROM_NORMALIZED_TABLE",
+            "ordering_reason": "MarketCandle has no source ingestion sequence; query sorts by open_time ASC",
             "intraday_gap_bars": gap_count,
+            "live_intraday_gap_bars": live_gap_count,
             "providers": providers,
             "data_modes": data_modes,
             "data_statuses": data_statuses,
@@ -329,6 +358,7 @@ def evaluate_multi_expiry_readiness(
             {
                 "security_id": b["security_id"],
                 "canonical_symbols": sorted(b["canonical_symbols"]),
+                "real_canonical_symbols": sorted(b["real_canonical_symbols"]),
                 "has_contract_metadata": b["security_id"] in contracts_by_sec,
                 "expiry_date": (
                     contracts_by_sec[b["security_id"]].expiry_date.isoformat()
@@ -336,7 +366,10 @@ def evaluate_multi_expiry_readiness(
                     else None
                 ),
                 "bar_count": b["bar_count"],
+                "real_bar_count": b["real_bar_count"],
+                "fixture_bar_count": b["fixture_bar_count"],
                 "sessions_ist": len(b["sessions_ist"]),
+                "real_sessions_ist": len(b["real_sessions_ist"]),
                 "earliest_utc": b["earliest_utc"].isoformat(),
                 "latest_utc": b["latest_utc"].isoformat(),
                 "is_fixture_only": b["is_fixture_only"],

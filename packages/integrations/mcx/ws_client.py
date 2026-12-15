@@ -127,7 +127,7 @@ class McxWebSocketClient:
                 if max_reconnects is not None and self.stats.reconnect_attempts > max_reconnects:
                     self.stats.state = "FAILED"
                     return
-                delay = full_jitter_delay(attempt, base_seconds=self._settings.mcx_retry_base_delay_seconds, rng=self._rng)
+                delay = full_jitter_delay(attempt, base_delay=self._settings.mcx_retry_base_delay_seconds, rng=self._rng)
                 attempt += 1
                 await asyncio.sleep(delay)
 

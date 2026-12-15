@@ -110,18 +110,22 @@ class McxClient(MarketDataPort):
         last_exc: Exception | None = None
         for attempt in range(self._settings.mcx_max_retries + 1):
             await self._rate_limiter.acquire()
+            retry_exc: httpx.HTTPError | None = None
             async with self._semaphore:
                 try:
                     resp = await self._client.request(method, path, headers=headers, params=params)
                 except httpx.HTTPError as exc:
-                    last_exc = exc
-                    self._breaker.record_failure()
-                    if attempt < self._settings.mcx_max_retries:
-                        await asyncio.sleep(
-                            full_jitter_delay(attempt, base_seconds=self._settings.mcx_retry_base_delay_seconds, rng=self._rng)
-                        )
-                        continue
-                    raise UpstreamUnavailable(f"MCX request failed: {type(exc).__name__}") from exc
+                    retry_exc = exc
+
+            if retry_exc is not None:
+                last_exc = retry_exc
+                self._breaker.record_failure()
+                if attempt < self._settings.mcx_max_retries:
+                    await asyncio.sleep(
+                        full_jitter_delay(attempt, base_delay=self._settings.mcx_retry_base_delay_seconds, rng=self._rng)
+                    )
+                    continue
+                raise UpstreamUnavailable(f"MCX request failed: {type(retry_exc).__name__}") from retry_exc
 
             if resp.status_code == 401:
                 raise UpstreamAuthRequired("MCX API rejected credentials (401)")
@@ -139,7 +143,7 @@ class McxClient(MarketDataPort):
                 self._breaker.record_failure()
                 if attempt < self._settings.mcx_max_retries:
                     await asyncio.sleep(
-                        full_jitter_delay(attempt, base_seconds=self._settings.mcx_retry_base_delay_seconds, rng=self._rng)
+                        full_jitter_delay(attempt, base_delay=self._settings.mcx_retry_base_delay_seconds, rng=self._rng)
                     )
                     continue
                 raise UpstreamUnavailable(f"MCX upstream error HTTP {resp.status_code}")
@@ -352,6 +356,8 @@ class McxClient(MarketDataPort):
         )
 
     async def contracts(self, root: str | None = None, *, refresh: bool = False) -> list[Contract]:
+        """Resolve currently active contracts via ``contracts_active()`` + ``instrument()`` (not an all-expiry master)."""
+
         active = await self.contracts_active()
         out = []
         for sym in active:
@@ -361,6 +367,8 @@ class McxClient(MarketDataPort):
         return out
 
     async def contracts_active(self) -> dict[str, ActiveContractRef]:
+        """Fetch active front-month contract references from ``GET /api/v1/contracts/active``."""
+
         cached = self._cache_get("contracts_active", 300.0)
         if cached is not None:
             return cached
@@ -380,6 +388,8 @@ class McxClient(MarketDataPort):
         return self._cache_set("contracts_active", out)
 
     async def contracts_expiries(self) -> dict[str, list[date]]:
+        """Fetch expiry dates per root from ``GET /api/v1/contracts/expiries`` (dates only; no per-expiry security IDs)."""
+
         raw = await self._request("GET", "/api/v1/contracts/expiries")
         exp_map = raw.get("expiries") or {}
         return {k.upper(): [date.fromisoformat(str(d)[:10]) for d in v] for k, v in exp_map.items()}
