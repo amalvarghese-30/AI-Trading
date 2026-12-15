@@ -18,3 +18,37 @@ jobs:
         with:
           node-version: "20"
       - run: cd apps/dashboard && npm ci && npm run build
+  postgres16-validation:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: stillworks_ci
+          POSTGRES_PASSWORD: ci_test_pw_only
+          POSTGRES_DB: stillworks_ci_admin
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U stillworks_ci -d stillworks_ci_admin"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PostgreSQL 16 client tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
+          pg_dump --version
+          pg_restore --version
+          psql --version
+      - run: pip install -e ".[dev,postgres]"
+      - name: Run mandatory PostgreSQL 16 migration & backup/restore suite
+        env:
+          REQUIRE_POSTGRES_TESTS: "1"
+          TEST_POSTGRES_URL: postgresql+psycopg://stillworks_ci:ci_test_pw_only@127.0.0.1:5432/stillworks_ci_admin
+        run: pytest -v tests/integration/postgres
