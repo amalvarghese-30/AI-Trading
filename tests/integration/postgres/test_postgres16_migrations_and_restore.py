@@ -280,8 +280,9 @@ def test_postgres16_scenario_c_downgrade_and_reupgrade(monkeypatch):
                         "INSERT INTO hypothesis_registry (hypothesis_id, family, title, strategy_id, instrument, timeframe, "
                         "primary_metric, cost_schedule_version, config_hash, params_json, status, created_at) "
                         "VALUES ('hyp_1','trend','Trend OOS','trend_follower','CRUDEOIL','15m','net_expectancy_inr',"
-                        "'mcx-crude-2026-v1','cfg123','{\"window\":20}','REGISTERED','2026-12-14T05:00:00+00:00')"
-                    )
+                        "'mcx-crude-2026-v1','cfg123', CAST(:pj AS json),'REGISTERED','2026-12-14T05:00:00+00:00')"
+                    ),
+                    {"pj": json.dumps({"window": 20})},
                 )
                 conn.execute(
                     text(
@@ -345,8 +346,9 @@ def test_postgres16_scenario_d_custom_dump_and_restore(tmp_path, monkeypatch):
                         "INSERT INTO hypothesis_registry (hypothesis_id, family, title, strategy_id, instrument, timeframe, "
                         "primary_metric, cost_schedule_version, config_hash, params_json, status, created_at) "
                         "VALUES ('hyp_dump_1','trend','Dump test','trend_follower','CRUDEOIL','15m','net_expectancy_inr',"
-                        "'mcx-crude-2026-v1','cfg_dump','{\"ema\":9}','REGISTERED','2026-12-14T05:00:00+00:00')"
-                    )
+                        "'mcx-crude-2026-v1','cfg_dump', CAST(:pj AS json),'REGISTERED','2026-12-14T05:00:00+00:00')"
+                    ),
+                    {"pj": json.dumps({"ema": 9})},
                 )
             src_checks = {
                 "contracts": _logical_table_checksum(src_eng, "contracts", "id"),
