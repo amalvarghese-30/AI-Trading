@@ -129,7 +129,7 @@ class AppContainer:
             from packages.db.models import NewsDocumentRow, NewsEventRow, SourceHealthRow
 
             with self.db.session() as s:
-                for doc in list(self.news_archive._documents.values()):
+                for doc in list(self.news_archive._docs_by_url.values()):
                     existing_doc = s.execute(
                         select(NewsDocumentRow)
                         .where(NewsDocumentRow.source_slug == doc.source_slug, NewsDocumentRow.article_hash == doc.article_hash)
@@ -140,7 +140,7 @@ class AppContainer:
                             NewsDocumentRow(
                                 document_id=doc.document_id,
                                 source_slug=doc.source_slug,
-                                source_grade=doc.source_grade.value,
+                                source_grade=doc.source_grade.value if hasattr(doc.source_grade, "value") else str(doc.source_grade),
                                 url=doc.url,
                                 canonical_url=doc.canonical_url,
                                 title=doc.title[:500],
