@@ -31,6 +31,7 @@ from services.trader_agents.personas import PersonaEvaluator
 
 def _test_settings(**overrides) -> Settings:
     base = dict(
+        _env_file=None,
         app_env="test",
         market_data_mode="synthetic",
         trading_mode=TradingMode.PAPER,
@@ -38,6 +39,10 @@ def _test_settings(**overrides) -> Settings:
         llm_enabled=False,
         news_collection_enabled=False,
         risk_capital_inr=100_000.0,
+        risk_max_risk_per_trade_inr=1000.0,
+        risk_max_daily_loss_inr=1000.0,
+        risk_max_open_positions=2,
+        risk_max_lots_per_order=1,
         risk_use_half_capital_rule=True,
         risk_active_capital_fraction=0.5,
         risk_daily_loss_pct_of_active=0.02,
@@ -305,7 +310,7 @@ def test_16_17_18_19_20_sizing_llm_timeout_kill_switch_and_traceability():
         async def complete_json(self, **_kw):
             raise LLMUnavailable("timeout")
 
-    orch = ResearchOrchestrator(_test_settings(llm_enabled=True), llm=_TimeoutLLM())
+    orch = ResearchOrchestrator(_test_settings(llm_enabled=True, llm_provider="deepseek"), llm=_TimeoutLLM())
     pkt = DecisionPacket(
         decision_task="test",
         instrument="CRUDEOIL",

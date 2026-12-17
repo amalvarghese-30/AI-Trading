@@ -198,6 +198,8 @@ class Candle(StrictModel):
     #: True when the bar was aggregated locally from captured ticks rather than
     #: served by the provider.
     locally_built: bool = False
+    security_id: str | None = None
+    canonical_symbol: str | None = None
 
     @model_validator(mode="after")
     def _ohlc_consistency(self) -> Candle:

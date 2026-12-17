@@ -50,16 +50,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async def _auto_loop():
             while True:
                 try:
-                    await container.poll_news()
-                    await container.run_research_cycle(container.settings.default_instrument)
+                    if container.settings.paper_auto_execute:
+                        await container.poll_news()
+                        await container.run_research_cycle(container.settings.default_instrument)
                     if container.options_collector.enabled:
                         await container.options_collector.collect_once(container.settings.default_instrument)
+                    if container.shadow_observer and container.shadow_observer.enabled:
+                        container.shadow_observer.observe_once(container.settings.default_instrument)
                 except Exception as exc:
                     import logging
                     logging.getLogger(__name__).warning("Background auto-loop error: %s", exc)
                 await asyncio.sleep(60.0)
 
-        if container.settings.app_env != "test" and container.settings.paper_auto_execute:
+        if container.settings.app_env != "test":
             bg_task = asyncio.create_task(_auto_loop())
 
         yield
@@ -683,6 +686,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "worker": get_worker_status(container.db),
             "tick_recorder": container.tick_recorder.status(),
             "options_collector": container.options_collector.status(),
+            "shadow_observer": container.shadow_observer.status() if container.shadow_observer else {"enabled": False},
         }
 
     # ------------------------------------------------- Phase 7 Research Endpoints
@@ -695,12 +699,63 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
+    @app.get("/api/research/datasets/{instrument}/{timeframe}/multi-expiry-readiness")
+    async def dataset_multi_expiry_readiness(instrument: str, timeframe: str = "15m", _u=Depends(get_current_user)):
+        from services.market_data.contract_calendar import evaluate_multi_expiry_readiness
+
+        try:
+            return evaluate_multi_expiry_readiness(container.db, instrument, timeframe)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
     @app.get("/api/research/regimes/current")
-    async def regimes_current(instrument: str = "CRUDEOIL", timeframe: str = "15m", _u=Depends(get_current_user)):
+    async def regimes_current(
+        instrument: str = "CRUDEOIL",
+        timeframe: str = "15m",
+        security_id: str | None = None,
+        _u=Depends(get_current_user),
+    ):
+        from services.research.phase8_prospective import resolve_verified_security_id
         from services.research.regime import analyze_regimes
 
-        candles = container.backfill_service.load_candles(instrument=instrument, timeframe=timeframe, limit=250)
-        return analyze_regimes(candles, instrument=instrument, timeframe=timeframe)
+        inst = instrument.upper()
+        try:
+            sec_id, can_sym = resolve_verified_security_id(container.db, inst, timeframe, security_id)
+        except ValueError as exc:
+            msg = str(exc)
+            code = "CONTRACT_AMBIGUOUS" if "CONTRACT_AMBIGUOUS" in msg else "CONTRACT_UNVERIFIED"
+            raise HTTPException(status_code=422, detail={"code": code, "message": msg})
+
+        candles = container.backfill_service.load_latest_candles(
+            instrument=inst,
+            timeframe=timeframe,
+            limit=250,
+            security_id=sec_id,
+            canonical_symbol=can_sym,
+        )
+        if not candles:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "NO_CONTRACT_CANDLES", "message": f"No closed candles for {inst} {timeframe} security_id={sec_id}"},
+            )
+        if any(not c.security_id or c.security_id != sec_id for c in candles):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "CONTRACT_CONTAMINATION",
+                    "message": f"Missing or mixed contract identity in candle window for security_id={sec_id}",
+                },
+            )
+        rg = analyze_regimes(candles, instrument=inst, timeframe=timeframe)
+        return {
+            **rg,
+            "instrument": inst,
+            "timeframe": timeframe,
+            "security_id": sec_id,
+            "canonical_symbol": can_sym,
+            "feature_cutoff_at": candles[-1].timestamp.isoformat(),
+            "candles_analysed": len(candles),
+        }
 
     @app.get("/api/research/shadow/status")
     async def shadow_status(limit: int = 25, _u=Depends(get_current_user)):
@@ -710,27 +765,110 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/research/shadow/record")
     async def shadow_record(request: Request, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
-        from services.research.phase7_validation import record_shadow_decision
+        from services.research.phase8_prospective import _resolve_verified_security_id, record_idempotent_shadow_decision
         from services.research.regime import analyze_regimes
 
         body = await request.json()
         inst = str(body.get("instrument", "CRUDEOIL")).upper()
         tf = str(body.get("timeframe", "15m"))
-        candles = container.backfill_service.load_candles(instrument=inst, timeframe=tf, limit=120)
+        try:
+            sec_id, _ = _resolve_verified_security_id(container.db, inst, tf, body.get("security_id"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        candles = container.backfill_service.load_latest_candles(instrument=inst, timeframe=tf, limit=120, security_id=sec_id)
         if not candles:
-            raise HTTPException(status_code=422, detail=f"No closed candles for {inst} {tf}")
+            raise HTTPException(status_code=422, detail=f"No closed candles for {inst} {tf} security_id={sec_id}")
         rg = analyze_regimes(candles, instrument=inst, timeframe=tf)
         cur_rg = (rg.get("current") or {}).get("regime", "UNKNOWN_OR_INSUFFICIENT_DATA")
-        return record_shadow_decision(
+        try:
+            return record_idempotent_shadow_decision(
+                container.db,
+                instrument=inst,
+                timeframe=tf,
+                security_id=sec_id,
+                regime=cur_rg,
+                direction=str(body.get("direction", "NO_TRADE")),
+                entry_price=candles[-1].close if str(body.get("direction", "NO_TRADE")).upper() in ("BUY", "SELL") else None,
+                feature_cutoff_at=candles[-1].timestamp,
+                strategy_id=str(body.get("strategy_id", "ensemble")),
+                no_trade_reason=body.get("no_trade_reason"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/research/shadow/observer/status")
+    async def shadow_observer_status(_u=Depends(get_current_user)):
+        return container.shadow_observer.status()
+
+    @app.post("/api/research/shadow/observer/start")
+    async def shadow_observer_start(_u=Depends(require_role(Role.OWNER))):
+        container.shadow_observer.start()
+        return container.shadow_observer.status()
+
+    @app.post("/api/research/shadow/observer/stop")
+    async def shadow_observer_stop(_u=Depends(require_role(Role.OWNER))):
+        container.shadow_observer.stop()
+        return container.shadow_observer.status()
+
+    # ------------------------------------------------- Phase 8 Prospective & Multi-Expiry
+    @app.get("/api/research/contracts")
+    async def research_contracts(_u=Depends(get_current_user)):
+        from services.market_data.contract_calendar import CANONICAL_CONTRACTS
+
+        return {
+            "contracts": [
+                {
+                    "root": spec.root,
+                    "exchange": spec.exchange,
+                    "segment": spec.segment,
+                    "multiplier_barrels": spec.multiplier_barrels,
+                    "tick_size_inr": spec.tick_size_inr,
+                    "spec_version": spec.spec_version,
+                }
+                for spec in CANONICAL_CONTRACTS.values()
+            ]
+        }
+
+    @app.get("/api/research/datasets/coverage")
+    async def research_datasets_coverage(_u=Depends(get_current_user)):
+        from services.market_data.contract_calendar import multi_expiry_readiness_report
+
+        return {
+            "series": [
+                multi_expiry_readiness_report(container.db, "CRUDEOIL", "15m"),
+                multi_expiry_readiness_report(container.db, "CRUDEOILM", "15m"),
+                multi_expiry_readiness_report(container.db, "CRUDEOIL", "1h"),
+                multi_expiry_readiness_report(container.db, "CRUDEOIL", "1d"),
+            ]
+        }
+
+    @app.post("/api/research/hypotheses", status_code=201)
+    async def create_hypothesis(request: Request, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.research.phase8_prospective import register_hypothesis
+
+        body = await request.json()
+        return register_hypothesis(
             container.db,
-            instrument=inst,
-            timeframe=tf,
-            regime=cur_rg,
-            direction=str(body.get("direction", "NO_TRADE")),
-            entry_price=candles[-1].close if str(body.get("direction", "NO_TRADE")).upper() in ("BUY", "SELL") else None,
-            feature_cutoff_at=candles[-1].timestamp,
-            no_trade_reason=body.get("no_trade_reason"),
+            family=str(body.get("family", "default")),
+            title=str(body.get("title", "Untitled hypothesis")),
+            strategy_id=str(body.get("strategy_id", "trend_follower")),
+            instrument=str(body.get("instrument", "CRUDEOIL")),
+            timeframe=str(body.get("timeframe", "15m")),
+            primary_metric=str(body.get("primary_metric", "net_expectancy_inr")),
+            params=body.get("params") or {},
         )
+
+    @app.get("/api/research/hypotheses")
+    async def get_hypotheses(limit: int = 50, _u=Depends(get_current_user)):
+        from services.research.phase8_prospective import list_hypotheses
+
+        return {"hypotheses": list_hypotheses(container.db, limit=min(limit, 100))}
+
+    @app.get("/api/research/shadow/readiness")
+    async def shadow_readiness(_u=Depends(get_current_user)):
+        from services.research.phase8_prospective import shadow_readiness_summary
+
+        return shadow_readiness_summary(container.db)
 
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket):

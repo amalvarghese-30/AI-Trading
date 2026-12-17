@@ -44,7 +44,13 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    settings = get_settings()
+    override = config.get_main_option("sqlalchemy.url", None)
+    if override:
+        from packages.common.settings import Settings
+
+        settings = Settings(_env_file=None, database_url=override)
+    else:
+        settings = get_settings()
     connectable = create_db_engine(settings)
     with connectable.connect() as connection:
         context.configure(

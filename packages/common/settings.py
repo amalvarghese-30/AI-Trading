@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     tick_recorder_rotate_seconds: int = 900
     options_collector_enabled: bool = False
     options_collector_interval_seconds: int = Field(default=300, ge=60, le=3600)
+    shadow_observer_enabled: bool = False
+    shadow_observer_interval_seconds: int = Field(default=900, ge=60, le=3600)
 
     # ------------------------------------------------------------ news/LLM
     news_collection_enabled: bool = True

@@ -43,6 +43,7 @@ export function App() {
   const [regimeCur, setRegimeCur] = useState<any>(null);
   const [manifestOut, setManifestOut] = useState<any>(null);
   const [shadowOut, setShadowOut] = useState<any>(null);
+  const [shadowReady, setShadowReady] = useState<any>(null);
   const [attrOut, setAttrOut] = useState<any>(null);
   const [stratCmp, setStratCmp] = useState<any>(null);
   const [mlEval, setMlEval] = useState<any>(null);
@@ -840,7 +841,7 @@ export function App() {
                   onClick={async () => {
                     setLoading(true);
                     try {
-                      const [cv, jb, rc, oc, dr, rj, so, rg, mf, sh] = await Promise.all([
+                      const [cv, jb, rc, oc, dr, rj, so, rg, mf, sh, sr] = await Promise.all([
                         apiGet("/api/history/coverage"),
                         apiGet("/api/history/jobs"),
                         apiGet("/api/recorder/status"),
@@ -848,9 +849,12 @@ export function App() {
                         apiGet("/api/research/daily-report"),
                         apiGet("/api/research/jobs?limit=15"),
                         apiGet("/api/system/operations"),
-                        apiGet(`/api/research/regimes/current?instrument=${symbol}&timeframe=${timeframe}`),
+                        apiGet(`/api/research/regimes/current?instrument=${symbol}&timeframe=${timeframe}`).catch((err: any) => ({
+                          error: String(err?.message || "CONTRACT_AMBIGUOUS"),
+                        })),
                         apiGet(`/api/research/datasets/${symbol}/${timeframe}/manifest`),
                         apiGet("/api/research/shadow/status"),
+                        apiGet("/api/research/shadow/readiness"),
                       ]);
                       setHistCoverage(cv);
                       setHistJobs(jb);
@@ -862,6 +866,7 @@ export function App() {
                       setRegimeCur(rg);
                       setManifestOut(mf);
                       setShadowOut(sh);
+                      setShadowReady(sr);
                     } finally { setLoading(false); }
                   }}
                   className="px-3 py-1.5 rounded text-xs font-bold border"
@@ -934,8 +939,14 @@ export function App() {
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs mono">
                 <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
                   <div className="font-bold">CAUSAL REGIME ({regimeCur?.method_version || "causal-regime-v1"})</div>
-                  <div>Regime: <StatusBadge status={regimeCur?.current?.regime || "UNKNOWN"} /></div>
-                  <div style={{ color: "var(--text-secondary)" }}>Conf: {regimeCur?.current?.confidence ?? "--"} · Cutoff (IST): {regimeCur?.current?.timestamp_ist || "--"}</div>
+                  {regimeCur?.error ? (
+                    <div style={{ color: "var(--accent-red, #ef4444)" }}>Fail-closed: {regimeCur.error}</div>
+                  ) : (
+                    <>
+                      <div>Regime: <StatusBadge status={regimeCur?.current?.regime || "UNKNOWN"} /> · Contract: {regimeCur?.canonical_symbol || regimeCur?.security_id || "--"}</div>
+                      <div style={{ color: "var(--text-secondary)" }}>Conf: {regimeCur?.current?.confidence ?? "--"} · Bars: {regimeCur?.candles_analysed ?? regimeCur?.bars_analysed ?? 0} · Cutoff (IST): {regimeCur?.current?.timestamp_ist || "--"}</div>
+                    </>
+                  )}
                 </div>
                 <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
                   <div className="font-bold">DATASET MANIFEST</div>
@@ -943,9 +954,9 @@ export function App() {
                   <div style={{ color: "var(--text-secondary)" }}>Bars: {manifestOut?.bar_count ?? 0} · Sessions (IST): {manifestOut?.trading_sessions_ist ?? 0} · {manifestOut?.continuous_series_status || "--"}</div>
                 </div>
                 <div className="rounded-lg border p-3 space-y-1" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
-                  <div className="font-bold">SHADOW LEDGER (PAPER ONLY)</div>
-                  <div>Recorded Decisions: {shadowOut?.count ?? 0}</div>
-                  <div style={{ color: "var(--text-secondary)" }}>Latest: {shadowOut?.decisions?.[0]?.decision_id || "none"} ({shadowOut?.decisions?.[0]?.status || "--"})</div>
+                  <div className="font-bold">SHADOW LEDGER (PAPER ONLY · HYPOTHETICAL)</div>
+                  <div>Status: <StatusBadge status={shadowReady?.readiness_status || "COLLECTING"} /> · Raw: {shadowOut?.count ?? 0} · Non-Overlap: {shadowReady?.non_overlapping_outcomes ?? 0}</div>
+                  <div style={{ color: "var(--text-secondary)" }}>Sessions (IST): {shadowReady?.distinct_sessions_ist ?? 0} · Verified Open: {shadowOut?.legacy_diagnostics?.open_with_verified_contract ?? 0} · Missing ID: {shadowOut?.legacy_diagnostics?.open_missing_contract_id ?? 0} · Unverified ID: {shadowOut?.legacy_diagnostics?.open_unverified_contract_id ?? 0} · Latest: {shadowOut?.decisions?.[0]?.decision_id || "none"} ({shadowOut?.decisions?.[0]?.status || "--"})</div>
                 </div>
               </div>
             )}
@@ -957,6 +968,9 @@ export function App() {
                   {sysOps && (
                     <div style={{ color: "var(--text-secondary)" }}>
                       Worker: <StatusBadge status={sysOps.worker?.worker_available ? "ONLINE" : "WORKER_UNAVAILABLE"} /> · DB: {sysOps.db_dialect} · Disk: {sysOps.disk?.used_pct}% ({sysOps.disk?.alert_level}) · Free: {sysOps.disk?.free_mb}MB
+                      {sysOps.shadow_observer && (
+                        <> · Observer: {sysOps.shadow_observer.enabled ? "ON" : "OFF"} ({sysOps.shadow_observer.interval_seconds}s · {sysOps.shadow_observer.selected_canonical_symbol || sysOps.shadow_observer.selected_security_id || "unassigned"} · {sysOps.shadow_observer.last_outcome || "IDLE"})</>
+                      )}
                     </div>
                   )}
                 </div>

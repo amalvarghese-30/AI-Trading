@@ -1483,7 +1483,9 @@ class ShadowDecisionRow(Base):
     __table_args__ = (Index("ix_shd_inst_status", "instrument", "status", "created_at"),)
 
     decision_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    decision_key: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
     instrument: Mapped[str] = mapped_column(SHORT, nullable=False)
+    security_id: Mapped[str | None] = mapped_column(SHORT, nullable=True)
     timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
     dataset_version: Mapped[str | None] = mapped_column(ID, nullable=True)
     regime: Mapped[str] = mapped_column(SHORT, nullable=False)
@@ -1492,6 +1494,7 @@ class ShadowDecisionRow(Base):
     entry_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     outcome_horizon_bars: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    overlap_group_id: Mapped[str | None] = mapped_column(ID, nullable=True)
     hypothetical_gross_pnl_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
     hypothetical_net_pnl_inr: Mapped[float | None] = mapped_column(Float, nullable=True)
     cost_schedule_version: Mapped[str] = mapped_column(SHORT, nullable=False)
@@ -1500,4 +1503,25 @@ class ShadowDecisionRow(Base):
     status: Mapped[str] = mapped_column(SHORT, nullable=False, default="OPEN")
     feature_cutoff_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
     outcome_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)
+
+
+class HypothesisRegistryRow(Base):
+    """Gate 4: Pre-registered strategy/ML evaluation hypothesis."""
+
+    __tablename__ = "hypothesis_registry"
+    __table_args__ = (Index("ix_hyp_family_created", "family", "created_at"),)
+
+    hypothesis_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    family: Mapped[str] = mapped_column(SHORT, nullable=False)
+    title: Mapped[str] = mapped_column(LONG, nullable=False)
+    strategy_id: Mapped[str] = mapped_column(SHORT, nullable=False)
+    instrument: Mapped[str] = mapped_column(SHORT, nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    primary_metric: Mapped[str] = mapped_column(SHORT, nullable=False, default="net_expectancy_inr")
+    cost_schedule_version: Mapped[str] = mapped_column(SHORT, nullable=False, default="mcx-crude-2026-v1")
+    config_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    params_json: Mapped[dict] = mapped_column(JSONColumn, nullable=False)
+    status: Mapped[str] = mapped_column(SHORT, nullable=False, default="REGISTERED")
+    result_summary: Mapped[dict | None] = mapped_column(JSONColumn, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=timeutil.now_utc, nullable=False)

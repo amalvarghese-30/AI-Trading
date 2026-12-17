@@ -37,6 +37,10 @@ VALID_JOB_TYPES = frozenset({
     "agent_independence_analysis",
     "ml_dependence_evaluation",
     "shadow_outcome_reconciliation",
+    "continuous_series_build",
+    "strategy_generalisation_evaluation",
+    "regime_robustness_evaluation",
+    "ml_generalisation_evaluation",
 })
 VALID_INSTRUMENTS = frozenset({"CRUDEOIL", "CRUDEOILM"})
 VALID_TIMEFRAMES = frozenset({tf.value for tf in Timeframe})
@@ -659,6 +663,28 @@ def execute_research_job(db: Database, job: dict[str, Any], worker_id: str) -> d
         from services.research.phase7_validation import reconcile_shadow_outcomes
 
         result = reconcile_shadow_outcomes(db, candles, horizon_bars=int(params.get("horizon_bars", 4)))
+    elif jt == "continuous_series_build":
+        from services.market_data.contract_calendar import build_continuous_series
+
+        result = build_continuous_series(
+            db,
+            instrument=inst,
+            timeframe=tf,
+            roll_days_before_expiry=int(params.get("roll_days_before_expiry", 3)),
+            adjustment_method=str(params.get("adjustment_method", "UNADJUSTED_SPLICE")),
+        )
+    elif jt == "strategy_generalisation_evaluation":
+        from services.research.phase8_prospective import run_strategy_generalisation
+
+        result = run_strategy_generalisation(db, candles, instrument=inst, timeframe=tf, hypothesis_id=params.get("hypothesis_id"))
+    elif jt == "regime_robustness_evaluation":
+        from services.research.phase8_prospective import run_regime_robustness_study
+
+        result = run_regime_robustness_study(candles, instrument=inst, timeframe=tf)
+    elif jt == "ml_generalisation_evaluation":
+        from services.research.phase8_prospective import run_ml_generalisation_study
+
+        result = run_ml_generalisation_study(candles, instrument=inst, timeframe=tf)
     else:
         raise ValueError(f"Unsupported job_type: {jt}")
 
