@@ -215,6 +215,12 @@ def _classify_candle_provenance(data_mode: str | Any | None, provider: str | Non
     return "UNKNOWN"
 
 
+def _missing_intraday_bars(prev_ts: int | None, ts_sec: int, tf_sec: int) -> int:
+    if prev_ts is not None and tf_sec < 86400 and (ts_sec - prev_ts) > tf_sec and (ts_sec - prev_ts) <= 6 * 3600:
+        return max(0, int((ts_sec - prev_ts) // tf_sec) - 1)
+    return 0
+
+
 def evaluate_multi_expiry_readiness(
     db: Database,
     instrument: str = "CRUDEOIL",
@@ -223,7 +229,13 @@ def evaluate_multi_expiry_readiness(
     min_bars_per_contract: int = 30,
     min_sessions_per_contract: int = 2,
 ) -> dict[str, Any]:
-    """Phase 8.5 / 8.5.2: Deterministic read-only multi-expiry readiness & data-inventory evaluator."""
+    """Phase 8.5 / 8.5.3: Deterministic read-only multi-expiry readiness & data-inventory evaluator.
+
+    Gap diagnostics:
+    - ``intraday_gap_bars``: combined stored-row gaps per ``(security_id, data_mode)``.
+    - ``authentic_intraday_gap_bars``: gaps between consecutive ``AUTHENTIC`` rows only.
+    - ``live_intraday_gap_bars``: gaps between consecutive ``AUTHENTIC`` ``LIVE_UPSTREAM`` rows only.
+    """
 
     from packages.db.models import Contract as ContractRow
     from packages.schemas.enums import DataMode
@@ -266,6 +278,7 @@ def evaluate_multi_expiry_readiness(
     seen_ts_by_stream: dict[tuple[str, str], set[int]] = {}
     modes_by_sec_ts: dict[tuple[str, int], set[str]] = {}
     prev_ts_by_stream: dict[tuple[str, str], int] = {}
+    prev_auth_ts_by_stream: dict[tuple[str, str], int] = {}
     duplicate_candles = 0
     gap_count = 0
     authentic_gap_count = 0
@@ -307,15 +320,15 @@ def evaluate_multi_expiry_readiness(
             seen.add(ts_sec)
         modes_by_sec_ts.setdefault((sec_id, ts_sec), set()).add(mode)
 
-        prev = prev_ts_by_stream.get(stream_key)
-        if prev is not None and tf_sec < 86400 and (ts_sec - prev) > tf_sec and (ts_sec - prev) <= 6 * 3600:
-            bars_missing = max(0, int((ts_sec - prev) // tf_sec) - 1)
-            gap_count += bars_missing
-            if prov_class == "AUTHENTIC":
-                authentic_gap_count += bars_missing
-                if mode == DataMode.LIVE_UPSTREAM.value:
-                    live_gap_count += bars_missing
+        gap_count += _missing_intraday_bars(prev_ts_by_stream.get(stream_key), ts_sec, tf_sec)
         prev_ts_by_stream[stream_key] = ts_sec
+
+        if prov_class == "AUTHENTIC":
+            auth_missing = _missing_intraday_bars(prev_auth_ts_by_stream.get(stream_key), ts_sec, tf_sec)
+            authentic_gap_count += auth_missing
+            if mode == DataMode.LIVE_UPSTREAM.value:
+                live_gap_count += auth_missing
+            prev_auth_ts_by_stream[stream_key] = ts_sec
 
         bucket = per_sec.setdefault(
             sec_id,
