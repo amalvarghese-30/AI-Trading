@@ -43,35 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        import asyncio
-
-        bg_task = None
-
-        async def _auto_loop():
-            while True:
-                try:
-                    if container.settings.paper_auto_execute:
-                        await container.poll_news()
-                        await container.run_research_cycle(container.settings.default_instrument)
-                    if container.options_collector.enabled:
-                        await container.options_collector.collect_once(container.settings.default_instrument)
-                    if container.shadow_observer and container.shadow_observer.enabled:
-                        container.shadow_observer.observe_once(container.settings.default_instrument)
-                except Exception as exc:
-                    import logging
-                    logging.getLogger(__name__).warning("Background auto-loop error: %s", exc)
-                await asyncio.sleep(60.0)
-
-        if container.settings.app_env != "test":
-            bg_task = asyncio.create_task(_auto_loop())
-
         yield
-        if bg_task is not None:
-            bg_task.cancel()
-            try:
-                await bg_task
-            except asyncio.CancelledError:
-                pass
         await container.market_port.aclose()
 
     app = FastAPI(title=container.settings.app_name, version=container.settings.app_version, lifespan=lifespan)
@@ -676,6 +648,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         used_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total else 0.0
         free_mb = round(usage.free / (1024 * 1024), 1)
         disk_level = "CRITICAL" if used_pct >= 95 else ("HIGH" if used_pct >= 90 else ("WARNING" if used_pct >= 85 else "OK"))
+        ops_snap = container.supervisor.snapshot(container.db, container=container) if container.supervisor else {}
         return {
             "api_version": container.settings.app_version,
             "commit": resolve_git_commit(),
@@ -687,7 +660,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "tick_recorder": container.tick_recorder.status(),
             "options_collector": container.options_collector.status(),
             "shadow_observer": container.shadow_observer.status() if container.shadow_observer else {"enabled": False},
+            "control_plane": ops_snap,
         }
+
+    @app.get("/api/system/services")
+    async def system_services(_u=Depends(get_current_user)):
+        if container.supervisor is None:
+            return {"services": [], "alerts": [], "summary": {}}
+        return container.supervisor.snapshot(container.db, container=container)
+
+    @app.post("/api/system/services/{service_id}/{action}")
+    async def control_system_service(service_id: str, action: str, u: AuthenticatedUser = Depends(require_role(Role.OWNER))):
+        if action not in ("start", "stop", "restart"):
+            raise HTTPException(status_code=422, detail=f"Invalid action: {action}")
+        if container.supervisor is None:
+            raise HTTPException(status_code=503, detail="Supervisor unavailable")
+        enable = action in ("start", "restart")
+        try:
+            st = container.supervisor.set_enabled(service_id, enable, reason=None if enable else "Stopped by operator")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        container.supervisor.persist_control_override(container.db, service_id, enable, actor=u.username)
+        if service_id == "tick_recorder":
+            container.tick_recorder.enable() if enable else container.tick_recorder.disable()
+        elif service_id == "options_collector":
+            container.options_collector.start() if enable else container.options_collector.stop()
+        elif service_id == "shadow_observer" and container.shadow_observer:
+            container.shadow_observer.start() if enable else container.shadow_observer.stop()
+        return {"ok": True, "action": action, "service": st.to_dict()}
+
+    @app.post("/api/research/eod-report")
+    async def trigger_eod_report(instrument: str = "CRUDEOIL", _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
+        from services.operations.supervisor import generate_eod_synthesis_report
+
+        return generate_eod_synthesis_report(container.db, container.settings, instrument)
 
     # ------------------------------------------------- Phase 7 Research Endpoints
     @app.get("/api/research/datasets/{instrument}/{timeframe}/manifest")

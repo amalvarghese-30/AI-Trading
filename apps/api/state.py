@@ -55,6 +55,7 @@ class AppContainer:
     backfill_service: object | None = None
     options_collector: object | None = None
     shadow_observer: object | None = None
+    supervisor: object | None = None
     _prev_options_total_oi: dict[str, float] = field(default_factory=dict)
 
     @classmethod
@@ -62,6 +63,7 @@ class AppContainer:
         from packages.db.base import Database
         from packages.db.repository import AuditRepository
         from services.market_data.backfill import HistoricalBackfillService
+        from services.operations.supervisor import OperationalSupervisor
         from services.research.lab import OptionsSnapshotCollector
         from services.research.phase8_prospective import ProspectiveShadowObserver
 
@@ -75,6 +77,7 @@ class AppContainer:
         backfill = HistoricalBackfillService(db, port, resolver)
         opt_col = OptionsSnapshotCollector(db, port, enabled=cfg.options_collector_enabled, interval_seconds=cfg.options_collector_interval_seconds)
         shadow_obs = ProspectiveShadowObserver(db, backfill, enabled=cfg.shadow_observer_enabled, interval_seconds=cfg.shadow_observer_interval_seconds)
+        supervisor = OperationalSupervisor(cfg)
         archive = NewsArchive()
         # Seed one verified public-domain fixture notice in fixture/synthetic mode only
         if cfg.market_data_mode in ("fixture", "synthetic"):
@@ -114,16 +117,41 @@ class AppContainer:
             backfill_service=backfill,
             options_collector=opt_col,
             shadow_observer=shadow_obs,
+            supervisor=supervisor,
         )
 
     async def poll_news(self) -> int:
         if not self.settings.news_collection_enabled or self.settings.app_env == "test":
             return 0
         added = await poll_official_feeds(self.settings, self.news_archive)
-        if added > 0 and self.db is not None:
-            from packages.db.models import NewsEventRow
+        if self.db is not None:
+            from sqlalchemy import select
+            from packages.db.models import NewsDocumentRow, NewsEventRow, SourceHealthRow
 
             with self.db.session() as s:
+                for doc in list(self.news_archive._documents.values()):
+                    existing_doc = s.execute(
+                        select(NewsDocumentRow)
+                        .where(NewsDocumentRow.source_slug == doc.source_slug, NewsDocumentRow.article_hash == doc.article_hash)
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    if existing_doc is None and s.get(NewsDocumentRow, doc.document_id) is None:
+                        s.add(
+                            NewsDocumentRow(
+                                document_id=doc.document_id,
+                                source_slug=doc.source_slug,
+                                source_grade=doc.source_grade.value,
+                                url=doc.url,
+                                canonical_url=doc.canonical_url,
+                                title=doc.title[:500],
+                                summary=doc.summary,
+                                language=doc.language,
+                                published_at=doc.published_at,
+                                fetched_at=doc.fetched_at,
+                                article_hash=doc.article_hash,
+                                ingested_at=timeutil.now_utc(),
+                            )
+                        )
                 for ev_id, ev in list(self.news_archive._events.items()):
                     if s.get(NewsEventRow, ev_id) is None:
                         s.add(
@@ -147,6 +175,23 @@ class AppContainer:
                                 official_confirmation=ev.official_confirmation,
                             )
                         )
+                for slug, hinfo in getattr(self.news_archive, "_source_health", {}).items():
+                    row = s.get(SourceHealthRow, slug)
+                    now_utc = timeutil.now_utc()
+                    if row is None:
+                        row = SourceHealthRow(source_slug=slug)
+                        s.add(row)
+                    row.status = hinfo["status"]
+                    row.checked_at = hinfo.get("checked_at") or now_utc
+                    if hinfo["status"] == "HEALTHY":
+                        row.last_success_at = now_utc
+                        row.last_error = None
+                        row.consecutive_failures = 0
+                        row.documents_last_24h = (row.documents_last_24h or 0) + int(hinfo.get("added", 0))
+                    elif hinfo["status"] == "FAILED":
+                        row.last_error_at = now_utc
+                        row.last_error = hinfo.get("error")
+                        row.consecutive_failures = (row.consecutive_failures or 0) + 1
         return added
 
     async def run_research_cycle(self, symbol: str = "CRUDEOIL") -> dict:

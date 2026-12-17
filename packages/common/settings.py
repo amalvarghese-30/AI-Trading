@@ -88,6 +88,16 @@ class Settings(BaseSettings):
     options_collector_interval_seconds: int = Field(default=300, ge=60, le=3600)
     shadow_observer_enabled: bool = False
     shadow_observer_interval_seconds: int = Field(default=900, ge=60, le=3600)
+    shadow_reconcile_interval_seconds: int = Field(default=900, ge=60, le=86400)
+    ws_stream_enabled: bool = False
+    contract_sync_interval_seconds: int = Field(default=3600, ge=300, le=86400)
+    backfill_scheduler_enabled: bool = False
+    backfill_interval_seconds: int = Field(default=1800, ge=300, le=86400)
+    autonomous_research_enabled: bool = False
+    autonomous_research_interval_seconds: int = Field(default=900, ge=180, le=86400)
+    eod_synthesis_enabled: bool = False
+    eod_synthesis_hour_ist: int = Field(default=23, ge=0, le=23)
+    eod_synthesis_minute_ist: int = Field(default=56, ge=0, le=59)
 
     # ------------------------------------------------------------ news/LLM
     news_collection_enabled: bool = True
