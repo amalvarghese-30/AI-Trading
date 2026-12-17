@@ -1021,6 +1021,7 @@ export function App() {
                       <span className="font-bold">AUTONOMOUS OPERATIONS CONTROL PLANE</span>
                       <span style={{ color: "var(--text-secondary)" }}>
                         Running: {sysOps.control_plane.summary?.running ?? 0} · Degraded: {sysOps.control_plane.summary?.degraded ?? 0} · Stopped: {sysOps.control_plane.summary?.stopped ?? 0} · Blocked: {sysOps.control_plane.summary?.blocked ?? 0} · Failed: {sysOps.control_plane.summary?.failed ?? 0}
+                        {sysOps.control_plane.news_sources ? ` · News Sources: ${sysOps.control_plane.news_sources.healthy}/${sysOps.control_plane.news_sources.total} healthy (${sysOps.control_plane.news_sources.disabled} disabled)` : ""}
                       </span>
                     </div>
                     {(sysOps.control_plane.alerts || []).length > 0 && (
@@ -1038,7 +1039,7 @@ export function App() {
                           <div className="min-w-0">
                             <div className="font-semibold truncate">{svc.name}</div>
                             <div className="truncate" style={{ color: "var(--text-secondary)" }}>
-                              {svc.category} · fresh={svc.data_freshness || "UNKNOWN"} {svc.lag_seconds != null ? `· lag=${svc.lag_seconds}s` : ""} {svc.last_error ? `· err=${svc.last_error}` : ""}
+                              {svc.category} · act={svc.activity_state || "UNKNOWN"} · fresh={svc.data_freshness || "UNKNOWN"} {svc.expected_interval_seconds ? `· every ${svc.expected_interval_seconds}s` : ""} {svc.lag_seconds != null ? `· lag=${svc.lag_seconds}s` : ""} {svc.last_error ? `· err=${svc.last_error}` : ""}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -1054,6 +1055,18 @@ export function App() {
                                 style={{ borderColor: "var(--border)" }}
                               >
                                 {svc.enabled ? "Stop" : "Start"}
+                              </button>
+                            )}
+                            {svc.restartable && (
+                              <button
+                                onClick={async () => {
+                                  await apiPost(`/api/system/services/${svc.service_id}/restart`);
+                                  setSysOps(await apiGet("/api/system/operations"));
+                                }}
+                                className="px-2 py-0.5 rounded border"
+                                style={{ borderColor: "var(--border)" }}
+                              >
+                                Restart
                               </button>
                             )}
                           </div>

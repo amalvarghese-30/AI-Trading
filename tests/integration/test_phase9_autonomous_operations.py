@@ -74,7 +74,7 @@ def test_2_supervisor_transitions_degraded_failed_and_overrides(tmp_path: Path) 
 
     sup.persist_control_override(container.db, "shadow_observer", True, actor="owner")
     overrides = sup.load_control_overrides(container.db)
-    assert overrides["shadow_observer"] is True
+    assert overrides["shadow_observer"]["enabled"] is True
 
     sup.persist_worker_snapshot(container.db)
     snap = sup.snapshot(container.db, container=container)
