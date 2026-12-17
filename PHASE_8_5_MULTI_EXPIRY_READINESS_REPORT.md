@@ -3,13 +3,17 @@
 ## Deterministic Evaluator (`evaluate_multi_expiry_readiness`)
 Implemented in `services/market_data/contract_calendar.py` and exposed read-only at `GET /api/research/datasets/{instrument}/{timeframe}/multi-expiry-readiness`.
 
+### Provenance-Hardened Qualification (Updated in Phase 8.5.2)
+- Only `AUTHENTIC_DATA_MODES` (`DataMode.LIVE_UPSTREAM`, `DataMode.LOCAL_CAPTURE` without contradictory fixture/synthetic provider) count toward `authentic_bars`, `real_bars`, `authentic_sessions_ist`, `real_sessions_ist`, `authentic_contracts`, and candle-derived `auth_canonicals`.
+- `RECORDED_FIXTURE` (`mcx-fixture`), `SYNTHETIC_DEMO` (`mcx-synthetic-demo`), `IMPORTED`, unknown/missing modes, and contradictory provenance are tracked separately and can never satisfy `READY_FOR_RESEARCH_VALIDATION`.
+
 ### State Machine
-1. `CONTRACT_IDENTITY_CONFLICT`: conflicting `canonical_symbol` values for a `security_id` across `MarketCandle` and `ContractRow`.
-2. `BLOCKED_BY_DATA_AVAILABILITY`: fewer than 2 distinct **non-fixture** `security_id`s with closed candles (synthetic/fixture IDs are explicitly excluded).
-3. `CONTRACT_METADATA_INCOMPLETE`: 2+ non-fixture candle contracts exist, but at least one lacks a persisted `ContractRow`.
-4. `INSUFFICIENT_MULTI_EXPIRY_HISTORY`: 2+ contracts have metadata, but fewer than 2 meet minimum bar (`30`) and IST session (`2`) counts.
-5. `READY_FOR_RESEARCH_VALIDATION`: 2+ verified non-fixture contracts pass all metadata, identity, and history checks.
+1. `CONTRACT_IDENTITY_CONFLICT`: conflicting `canonical_symbol` values across `AUTHENTIC` `MarketCandle` rows and `ContractRow`.
+2. `BLOCKED_BY_DATA_AVAILABILITY`: fewer than 2 distinct `AUTHENTIC` `security_id`s with closed candles.
+3. `CONTRACT_METADATA_INCOMPLETE`: 2+ `AUTHENTIC` candle contracts exist, but at least one lacks a persisted `ContractRow`.
+4. `INSUFFICIENT_MULTI_EXPIRY_HISTORY`: 2+ `AUTHENTIC` contracts have metadata, but fewer than 2 meet minimum authentic bar (`30`) and authentic IST session (`2`) counts.
+5. `READY_FOR_RESEARCH_VALIDATION`: 2+ verified `AUTHENTIC` contracts pass all metadata, identity, and history checks.
 
 ### Production vs Test Evidence
-- **Production (`2026-12-15T19:17:30Z`):** `1` distinct `security_id` per series and `0` `contracts` rows → **`BLOCKED_BY_DATA_AVAILABILITY`**.
-- **Local Synthetic Tests (`test_phase8_5_market_data_readiness.py`):** Verified all 5 state transitions, fixture-only exclusion, placeholder exclusion, gap/duplicate counting, and zero-order safety.
+- **Production (Historical Read-Only Snapshot, `2026-12-15T19:17:30Z`):** `1` distinct `security_id` per series and `0` `contracts` rows → **`BLOCKED_BY_DATA_AVAILABILITY`**.
+- **Local Synthetic Tests (`test_phase8_5_2_provenance_integrity.py`, `test_phase8_5_market_data_readiness.py`):** Verified all provenance classes, state transitions, conflict isolation, gap/duplicate counting, and zero-order safety.

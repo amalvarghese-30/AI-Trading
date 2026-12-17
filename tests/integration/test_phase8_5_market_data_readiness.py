@@ -62,7 +62,7 @@ def _add_bars(
     days: int,
     bars_per_day: int,
     provider: str = "angelone",
-    data_mode: str = "live",
+    data_mode: str = "LIVE_UPSTREAM",
     gap_after_first: bool = False,
 ) -> None:
     with db.session() as s:
@@ -175,7 +175,7 @@ def test_insufficient_history_vs_ready_for_research_and_gap_placeholder_counts(t
                 closed=True,
                 locally_built=False,
                 data_status="HISTORICAL",
-                data_mode="live",
+                data_mode="LIVE_UPSTREAM",
                 provider="angelone",
             )
         )

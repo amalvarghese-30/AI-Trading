@@ -236,8 +236,8 @@ def test_mixed_one_real_bar_plus_fixture_bars_stays_insufficient(tmp_path):
 
     t0 = datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc)
     # 1 genuine bar per contract + 35 fixture bars across 3 sessions per contract
-    _seed_bar(db, bar_id="real_1", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=t0, provider="angelone", data_mode="live")
-    _seed_bar(db, bar_id="real_2", sec_id="576999", can_sym="CRUDEOIL@2027-01-19", ts=t0, provider="angelone", data_mode="live")
+    _seed_bar(db, bar_id="real_1", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=t0, provider="angelone", data_mode="LIVE_UPSTREAM")
+    _seed_bar(db, bar_id="real_2", sec_id="576999", can_sym="CRUDEOIL@2027-01-19", ts=t0, provider="angelone", data_mode="LIVE_UPSTREAM")
     for d in range(3):
         for b in range(12):
             ts = t0 + timedelta(days=d + 1, minutes=15 * b)
@@ -262,7 +262,7 @@ def test_one_real_contract_plus_fixture_only_second_contract_stays_blocked(tmp_p
     for d in range(3):
         for b in range(12):
             ts = t0 + timedelta(days=d, minutes=15 * b)
-            _seed_bar(db, bar_id=f"r1_{d}_{b}", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=ts, provider="angelone", data_mode="live")
+            _seed_bar(db, bar_id=f"r1_{d}_{b}", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=ts, provider="angelone", data_mode="LIVE_UPSTREAM")
             _seed_bar(db, bar_id=f"fx2_{d}_{b}", sec_id="576999", can_sym="CRUDEOIL@2027-01-19", ts=ts, provider="fixture", data_mode="fixture")
 
     res = evaluate_multi_expiry_readiness(db, "CRUDEOIL", "15m")
@@ -279,8 +279,8 @@ def test_two_qualifying_real_contracts_plus_extra_fixture_bars_and_conflict_isol
     t0 = datetime(2026, 11, 1, 4, 0, tzinfo=timezone.utc)
     for d in range(3):
         for b in range(12):
-            _seed_bar(db, bar_id=f"r1_{d}_{b}", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=t0 + timedelta(days=d, minutes=15 * b), provider="angelone", data_mode="live")
-            _seed_bar(db, bar_id=f"r2_{d}_{b}", sec_id="576999", can_sym="CRUDEOIL@2027-01-19", ts=t0 + timedelta(days=d + 30, minutes=15 * b), provider="angelone", data_mode="live")
+            _seed_bar(db, bar_id=f"r1_{d}_{b}", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=t0 + timedelta(days=d, minutes=15 * b), provider="angelone", data_mode="LIVE_UPSTREAM")
+            _seed_bar(db, bar_id=f"r2_{d}_{b}", sec_id="576999", can_sym="CRUDEOIL@2027-01-19", ts=t0 + timedelta(days=d + 30, minutes=15 * b), provider="angelone", data_mode="LIVE_UPSTREAM")
 
     # Fixture bar with conflicting canonical_symbol must NOT poison authoritative real identity
     _seed_bar(db, bar_id="fx_bad", sec_id="576264", can_sym="CRUDEOIL@2099-01-01", ts=t0 + timedelta(days=10), provider="fixture", data_mode="fixture")
@@ -307,8 +307,8 @@ def test_ordering_not_measurable_cross_mode_overlap_and_live_gap_not_closed_by_f
 
     t0 = datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc)
     # Insert live bar at t0 and t0+45m (2-bar gap at +15m and +30m), ingested in inverted order
-    _seed_bar(db, bar_id="l_later", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=t0 + timedelta(minutes=45), provider="angelone", data_mode="live", ingested_at=t0)
-    _seed_bar(db, bar_id="l_earlier", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=t0, provider="angelone", data_mode="live", ingested_at=t0 + timedelta(minutes=5))
+    _seed_bar(db, bar_id="l_later", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=t0 + timedelta(minutes=45), provider="angelone", data_mode="LIVE_UPSTREAM", ingested_at=t0)
+    _seed_bar(db, bar_id="l_earlier", sec_id="576264", can_sym="CRUDEOIL@2026-12-18", ts=t0, provider="angelone", data_mode="LIVE_UPSTREAM", ingested_at=t0 + timedelta(minutes=5))
 
     # Insert fixture bars at t0, t0+15m, t0+30m, t0+45m (overlapping t0 and t0+45m across data_mode, and filling gap in fixture mode)
     for b in range(4):
