@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import Enum
-from typing import Any, Literal
+from typing import Any
 
 from sqlalchemy import desc, func, select
 
@@ -20,18 +23,26 @@ from packages.db.models import (
     Contract,
     ContractExpiry,
     DailyReportRow,
-    DataCollectionJobRow,
     DecisionPacketRow,
+    EnsembleRunRow,
     MarketCandle,
+    ModelEvaluationRow,
     NewsEventRow,
+    OptionsChainSnapshotRow,
     OptionsCollectionRunRow,
     ResearchJobRow,
+    RiskDecisionRow,
     ShadowDecisionRow,
     SourceHealthRow,
     WorkerHeartbeatRow,
 )
+from services.news_intelligence.pipeline import sanitize_untrusted_text
+from services.market_data.contract_calendar import is_mcx_session_timestamp
 
 log = get_logger("stillworks.operations")
+
+RESTARTABLE_SERVICE_IDS = frozenset({"market_feed_ws", "tick_recorder", "options_collector", "shadow_observer"})
+WORKER_HEARTBEAT_STALE_SECONDS = 120
 
 
 class ServiceStatus(str, Enum):
@@ -49,22 +60,45 @@ class ManagedServiceState:
     name: str
     category: str
     status: str = ServiceStatus.STOPPED.value
+    activity_state: str = "STOPPED"
     enabled: bool = False
     controllable: bool = True
+    restartable: bool = False
+    owned_by_worker: bool = True
+    expected_interval_seconds: int | None = None
+    stale_after_seconds: int | None = None
     started_at: str | None = None
     last_heartbeat_at: str | None = None
     last_success_at: str | None = None
     last_attempt_at: str | None = None
+    last_data_at: str | None = None
     last_error: str | None = None
     lag_seconds: float | None = None
     queue_depth: int = 0
     retry_count: int = 0
+    restart_count: int = 0
     consecutive_failures: int = 0
     data_freshness: str = "UNKNOWN"
     details: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _ensure_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timeutil.UTC) if dt.tzinfo is None else dt
+
+
+def _parse_iso_safe(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = timeutil.parse_iso(raw)
+        return _ensure_utc(dt)
+    except Exception:
+        return None
 
 
 class OperationalSupervisor:
@@ -76,14 +110,80 @@ class OperationalSupervisor:
         live_creds_ok = settings.market_data_mode != "live" or settings.has_mcx_credentials()
         mcx_block_reason = None if live_creds_ok else "MCX_INTERNAL_API_KEY not configured for live mode"
 
+        def _init_worker_svc(
+            sid: str,
+            name: str,
+            category: str,
+            enabled: bool,
+            *,
+            controllable: bool = True,
+            restartable: bool = False,
+            blocked_reason: str | None = None,
+            interval_s: int | None = None,
+            grace_s: int = 120,
+            details: dict[str, Any] | None = None,
+        ) -> ManagedServiceState:
+            if blocked_reason:
+                return ManagedServiceState(
+                    service_id=sid,
+                    name=name,
+                    category=category,
+                    status=ServiceStatus.BLOCKED_BY_CONFIGURATION.value,
+                    activity_state="BLOCKED",
+                    enabled=False,
+                    controllable=controllable,
+                    restartable=restartable,
+                    owned_by_worker=True,
+                    expected_interval_seconds=interval_s,
+                    stale_after_seconds=(interval_s + grace_s) if interval_s else None,
+                    last_error=blocked_reason,
+                    data_freshness="BLOCKED",
+                    details=details or {},
+                )
+            if not enabled:
+                return ManagedServiceState(
+                    service_id=sid,
+                    name=name,
+                    category=category,
+                    status=ServiceStatus.STOPPED.value,
+                    activity_state="STOPPED",
+                    enabled=False,
+                    controllable=controllable,
+                    restartable=restartable,
+                    owned_by_worker=True,
+                    expected_interval_seconds=interval_s,
+                    stale_after_seconds=(interval_s + grace_s) if interval_s else None,
+                    data_freshness="UNKNOWN",
+                    details=details or {},
+                )
+            # Enabled worker-owned services start DEGRADED/AWAITING_FIRST_SUCCESS until first verified attempt
+            return ManagedServiceState(
+                service_id=sid,
+                name=name,
+                category=category,
+                status=ServiceStatus.DEGRADED.value,
+                activity_state="AWAITING_FIRST_SUCCESS",
+                enabled=True,
+                controllable=controllable,
+                restartable=restartable,
+                owned_by_worker=True,
+                expected_interval_seconds=interval_s,
+                stale_after_seconds=(interval_s + grace_s) if interval_s else None,
+                data_freshness="NO_DATA_YET",
+                details=details or {},
+            )
+
         self._services: dict[str, ManagedServiceState] = {
             "api_service": ManagedServiceState(
                 service_id="api_service",
                 name="FastAPI Control & Research API",
                 category="core",
                 status=ServiceStatus.RUNNING.value,
+                activity_state="ACTIVE",
                 enabled=True,
                 controllable=False,
+                restartable=False,
+                owned_by_worker=False,
                 started_at=now_iso,
                 last_heartbeat_at=now_iso,
                 last_success_at=now_iso,
@@ -93,127 +193,119 @@ class OperationalSupervisor:
                 service_id="research_worker",
                 name="Durable Async Research Worker",
                 category="worker",
-                status=ServiceStatus.STOPPED.value,
+                status=ServiceStatus.DEGRADED.value,
+                activity_state="AWAITING_FIRST_SUCCESS",
                 enabled=True,
                 controllable=False,
+                restartable=False,
+                owned_by_worker=True,
+                expected_interval_seconds=15,
+                stale_after_seconds=WORKER_HEARTBEAT_STALE_SECONDS,
+                data_freshness="NO_DATA_YET",
             ),
-            "market_feed_rest": ManagedServiceState(
-                service_id="market_feed_rest",
-                name="MCX REST Quotes & Health Feed",
-                category="feed",
-                status=ServiceStatus.RUNNING.value if live_creds_ok else ServiceStatus.BLOCKED_BY_CONFIGURATION.value,
-                enabled=live_creds_ok,
+            "market_feed_rest": _init_worker_svc(
+                "market_feed_rest",
+                "MCX REST Quotes & Health Feed",
+                "feed",
+                live_creds_ok,
                 controllable=False,
-                last_error=mcx_block_reason,
-                data_freshness="UNKNOWN" if live_creds_ok else "BLOCKED",
+                blocked_reason=mcx_block_reason,
+                interval_s=60,
             ),
-            "market_feed_ws": ManagedServiceState(
-                service_id="market_feed_ws",
-                name="MCX WebSocket Stream Consumer",
-                category="feed",
-                status=(
-                    ServiceStatus.BLOCKED_BY_CONFIGURATION.value
-                    if not live_creds_ok
-                    else (ServiceStatus.RUNNING.value if settings.ws_stream_enabled else ServiceStatus.STOPPED.value)
-                ),
-                enabled=bool(settings.ws_stream_enabled and live_creds_ok),
-                controllable=True,
-                last_error=mcx_block_reason,
+            "market_feed_ws": _init_worker_svc(
+                "market_feed_ws",
+                "MCX WebSocket Stream Consumer",
+                "feed",
+                bool(settings.ws_stream_enabled and live_creds_ok),
+                restartable=True,
+                blocked_reason=mcx_block_reason,
+                interval_s=60,
             ),
-            "contract_calendar_sync": ManagedServiceState(
-                service_id="contract_calendar_sync",
-                name="MCX Contract & Expiry Calendar Sync",
-                category="feed",
-                status=ServiceStatus.RUNNING.value if live_creds_ok else ServiceStatus.BLOCKED_BY_CONFIGURATION.value,
-                enabled=live_creds_ok,
-                controllable=True,
-                last_error=mcx_block_reason,
+            "contract_calendar_sync": _init_worker_svc(
+                "contract_calendar_sync",
+                "MCX Contract & Expiry Calendar Sync",
+                "feed",
+                live_creds_ok,
+                blocked_reason=mcx_block_reason,
+                interval_s=settings.contract_sync_interval_seconds,
             ),
-            "historical_backfill": ManagedServiceState(
-                service_id="historical_backfill",
-                name="Scheduled Candle Backfill & Gap Repair",
-                category="collector",
-                status=(
-                    ServiceStatus.BLOCKED_BY_CONFIGURATION.value
-                    if not live_creds_ok
-                    else (ServiceStatus.RUNNING.value if settings.backfill_scheduler_enabled else ServiceStatus.STOPPED.value)
-                ),
-                enabled=bool(settings.backfill_scheduler_enabled and live_creds_ok),
-                controllable=True,
-                last_error=mcx_block_reason,
+            "historical_backfill": _init_worker_svc(
+                "historical_backfill",
+                "Scheduled Candle Backfill & Gap Repair",
+                "collector",
+                bool(settings.backfill_scheduler_enabled and live_creds_ok),
+                blocked_reason=mcx_block_reason,
+                interval_s=settings.backfill_interval_seconds,
             ),
-            "tick_recorder": ManagedServiceState(
-                service_id="tick_recorder",
-                name="Local WebSocket Tick Capture",
-                category="collector",
-                status=ServiceStatus.RUNNING.value if settings.tick_recorder_enabled else ServiceStatus.STOPPED.value,
-                enabled=settings.tick_recorder_enabled,
-                controllable=True,
+            "tick_recorder": _init_worker_svc(
+                "tick_recorder",
+                "Local WebSocket Tick Capture",
+                "collector",
+                settings.tick_recorder_enabled,
+                restartable=True,
+                interval_s=60,
             ),
-            "options_collector": ManagedServiceState(
-                service_id="options_collector",
-                name="Prospective Options Chain Collector",
-                category="collector",
-                status=(
-                    ServiceStatus.BLOCKED_BY_CONFIGURATION.value
-                    if not live_creds_ok
-                    else (ServiceStatus.RUNNING.value if settings.options_collector_enabled else ServiceStatus.STOPPED.value)
-                ),
-                enabled=bool(settings.options_collector_enabled and live_creds_ok),
-                controllable=True,
-                last_error=mcx_block_reason,
+            "options_collector": _init_worker_svc(
+                "options_collector",
+                "Prospective Options Chain Collector",
+                "collector",
+                bool(settings.options_collector_enabled and live_creds_ok),
+                restartable=True,
+                blocked_reason=mcx_block_reason,
+                interval_s=settings.options_collector_interval_seconds,
             ),
-            "news_intelligence": ManagedServiceState(
-                service_id="news_intelligence",
-                name="Public News & Event Intelligence Engine",
-                category="news",
-                status=ServiceStatus.RUNNING.value if settings.news_collection_enabled else ServiceStatus.STOPPED.value,
-                enabled=settings.news_collection_enabled,
-                controllable=True,
+            "news_intelligence": _init_worker_svc(
+                "news_intelligence",
+                "Public News & Event Intelligence Engine",
+                "news",
+                settings.news_collection_enabled,
+                interval_s=settings.news_poll_interval_seconds,
             ),
-            "autonomous_research": ManagedServiceState(
-                service_id="autonomous_research",
-                name="20-Agent & DeepSeek Research Cycle",
-                category="agent",
-                status=ServiceStatus.RUNNING.value if settings.autonomous_research_enabled else ServiceStatus.STOPPED.value,
-                enabled=settings.autonomous_research_enabled,
-                controllable=True,
+            "autonomous_research": _init_worker_svc(
+                "autonomous_research",
+                "20-Agent & DeepSeek Research Cycle",
+                "agent",
+                settings.autonomous_research_enabled,
+                interval_s=settings.autonomous_research_interval_seconds,
                 details={"llm_enabled": settings.llm_enabled, "llm_provider": settings.llm_provider},
             ),
-            "eod_synthesis": ManagedServiceState(
-                service_id="eod_synthesis",
-                name="Scheduled EOD Research Synthesis",
-                category="agent",
-                status=ServiceStatus.RUNNING.value if settings.eod_synthesis_enabled else ServiceStatus.STOPPED.value,
-                enabled=settings.eod_synthesis_enabled,
-                controllable=True,
+            "eod_synthesis": _init_worker_svc(
+                "eod_synthesis",
+                "Scheduled EOD Research Synthesis",
+                "agent",
+                settings.eod_synthesis_enabled,
+                interval_s=86400,
+                grace_s=3600,
             ),
-            "shadow_observer": ManagedServiceState(
-                service_id="shadow_observer",
-                name="Prospective Shadow Observer (Observe-Only)",
-                category="research",
-                status=ServiceStatus.RUNNING.value if settings.shadow_observer_enabled else ServiceStatus.STOPPED.value,
-                enabled=settings.shadow_observer_enabled,
-                controllable=True,
+            "shadow_observer": _init_worker_svc(
+                "shadow_observer",
+                "Prospective Shadow Observer (Observe-Only)",
+                "research",
+                settings.shadow_observer_enabled,
+                restartable=True,
+                interval_s=settings.shadow_observer_interval_seconds,
             ),
-            "shadow_reconciler": ManagedServiceState(
-                service_id="shadow_reconciler",
-                name="Exact-Contract Shadow Outcome Reconciler",
-                category="research",
-                status=ServiceStatus.RUNNING.value if settings.shadow_observer_enabled else ServiceStatus.STOPPED.value,
-                enabled=settings.shadow_observer_enabled,
-                controllable=True,
+            "shadow_reconciler": _init_worker_svc(
+                "shadow_reconciler",
+                "Exact-Contract Shadow Outcome Reconciler",
+                "research",
+                settings.shadow_observer_enabled,
+                interval_s=settings.shadow_reconcile_interval_seconds,
             ),
             "monitoring_alerts": ManagedServiceState(
                 service_id="monitoring_alerts",
                 name="Health, Lag & Capacity Alert Monitor",
                 category="monitoring",
                 status=ServiceStatus.RUNNING.value,
+                activity_state="ACTIVE",
                 enabled=True,
                 controllable=False,
+                restartable=False,
+                owned_by_worker=False,
                 started_at=now_iso,
                 last_heartbeat_at=now_iso,
                 last_success_at=now_iso,
+                data_freshness="LIVE",
             ),
         }
 
@@ -224,6 +316,8 @@ class OperationalSupervisor:
         success: bool,
         error: str | None = None,
         data_freshness: str | None = None,
+        activity_state: str | None = None,
+        last_data_at: str | None = None,
         lag_seconds: float | None = None,
         details: dict[str, Any] | None = None,
     ) -> None:
@@ -233,10 +327,14 @@ class OperationalSupervisor:
         now_iso = timeutil.now_utc().isoformat()
         svc.last_attempt_at = now_iso
         svc.last_heartbeat_at = now_iso
+        if svc.started_at is None:
+            svc.started_at = now_iso
         if lag_seconds is not None:
             svc.lag_seconds = round(float(lag_seconds), 2)
         if data_freshness is not None:
             svc.data_freshness = data_freshness
+        if last_data_at is not None:
+            svc.last_data_at = last_data_at
         if details:
             svc.details.update(details)
         if success:
@@ -245,14 +343,16 @@ class OperationalSupervisor:
             svc.consecutive_failures = 0
             if svc.enabled:
                 svc.status = ServiceStatus.RUNNING.value
+                svc.activity_state = activity_state or "ACTIVE"
         else:
             svc.consecutive_failures += 1
             svc.retry_count += 1
             svc.last_error = error
             if svc.enabled:
                 svc.status = ServiceStatus.FAILED.value if svc.consecutive_failures >= 5 else ServiceStatus.DEGRADED.value
+                svc.activity_state = activity_state or ("FAILED" if svc.consecutive_failures >= 5 else "DEGRADED")
 
-    def set_enabled(self, service_id: str, enabled: bool, *, reason: str | None = None) -> ManagedServiceState:
+    def set_enabled(self, service_id: str, enabled: bool, *, reason: str | None = None, restarted: bool = False) -> ManagedServiceState:
         svc = self._services.get(service_id)
         if svc is None:
             raise ValueError(f"Unknown service_id: {service_id}")
@@ -260,12 +360,21 @@ class OperationalSupervisor:
             raise ValueError(f"Service {service_id} is not toggleable via control plane")
         svc.enabled = enabled
         if enabled:
-            svc.status = ServiceStatus.RUNNING.value
             svc.last_error = None
+            if restarted:
+                svc.restart_count += 1
+                svc.last_success_at = None
+                svc.status = ServiceStatus.DEGRADED.value
+                svc.activity_state = "AWAITING_FIRST_SUCCESS"
+                svc.data_freshness = "NO_DATA_YET"
+            else:
+                svc.status = ServiceStatus.RUNNING.value if svc.last_success_at else ServiceStatus.DEGRADED.value
+                svc.activity_state = "ACTIVE" if svc.last_success_at else "AWAITING_FIRST_SUCCESS"
             if svc.started_at is None:
                 svc.started_at = timeutil.now_utc().isoformat()
         else:
             svc.status = ServiceStatus.STOPPED.value
+            svc.activity_state = "STOPPED"
             if reason:
                 svc.last_error = reason
         return svc
@@ -296,22 +405,37 @@ class OperationalSupervisor:
                 existing.at = timeutil.now_utc()
                 existing.after = payload
 
-    def persist_control_override(self, db: Database, service_id: str, enabled: bool, actor: str = "owner") -> None:
+    def persist_control_override(
+        self,
+        db: Database,
+        service_id: str,
+        enabled: bool,
+        *,
+        actor: str = "owner",
+        action: str | None = None,
+        restart_nonce: str | None = None,
+    ) -> None:
+        act = action or ("START" if enabled else "STOP")
         with db.session() as s:
             s.add(
                 AuditLog(
                     id=new_id("ctl"),
                     actor=actor,
                     actor_role="OWNER",
-                    action="START" if enabled else "STOP",
+                    action=act,
                     entity_type="SERVICE_CONTROL",
                     entity_id=service_id,
-                    after={"service_id": service_id, "enabled": enabled},
+                    after={
+                        "service_id": service_id,
+                        "enabled": enabled,
+                        "action": act,
+                        "restart_nonce": restart_nonce,
+                    },
                     success=True,
                 )
             )
 
-    def load_control_overrides(self, db: Database) -> dict[str, bool]:
+    def load_control_overrides(self, db: Database) -> dict[str, dict[str, Any]]:
         with db.session() as s:
             rows = (
                 s.execute(
@@ -322,16 +446,28 @@ class OperationalSupervisor:
                 .scalars()
                 .all()
             )
-        overrides: dict[str, bool] = {}
+        overrides: dict[str, dict[str, Any]] = {}
         for r in rows:
             if r.entity_id and isinstance(r.after, dict) and "enabled" in r.after:
-                overrides[r.entity_id] = bool(r.after["enabled"])
+                overrides[r.entity_id] = {
+                    "enabled": bool(r.after["enabled"]),
+                    "action": r.after.get("action", "START" if r.after["enabled"] else "STOP"),
+                    "restart_nonce": r.after.get("restart_nonce"),
+                }
         return overrides
 
-    def snapshot(self, db: Database, *, container: Any = None) -> dict[str, Any]:
-        """Build authoritative operational status combining local state, worker snapshot, and DB telemetry."""
-        now = timeutil.now_utc()
+    def snapshot(
+        self,
+        db: Database,
+        *,
+        container: Any = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> dict[str, Any]:
+        """Build authoritative operational status combining worker liveness, staleness thresholds, and DB telemetry."""
+        now = _ensure_utc((clock or timeutil.now_utc)()) or timeutil.now_utc()
+        in_mcx_session, _ = is_mcx_session_timestamp(now)
         merged: dict[str, dict[str, Any]] = {sid: st.to_dict() for sid, st in self._services.items()}
+        alerts: list[dict[str, Any]] = []
 
         with db.session() as s:
             worker_snap = s.execute(
@@ -342,7 +478,7 @@ class OperationalSupervisor:
             if worker_snap and isinstance(worker_snap.after, dict):
                 for sid, wstate in worker_snap.after.items():
                     if sid in merged and sid != "api_service" and isinstance(wstate, dict):
-                        merged[sid] = wstate
+                        merged[sid] = dict(wstate)
 
             hb = s.execute(
                 select(WorkerHeartbeatRow).order_by(desc(WorkerHeartbeatRow.last_heartbeat_at)).limit(1)
@@ -360,20 +496,28 @@ class OperationalSupervisor:
             latest_opt = s.execute(select(OptionsCollectionRunRow).order_by(desc(OptionsCollectionRunRow.attempted_at)).limit(1)).scalar_one_or_none()
             latest_report = s.execute(select(DailyReportRow).order_by(desc(DailyReportRow.created_at)).limit(1)).scalar_one_or_none()
 
-        # Reconcile worker heartbeat state
+        # Reconcile worker heartbeat liveness
+        worker_alive = False
+        worker_stopped = False
+        hb_age: float | None = None
         if hb is not None:
-            hb_age = max(0.0, (now - hb.last_heartbeat_at).total_seconds())
-            w_status = ServiceStatus.RUNNING.value if hb_age <= 120 else ServiceStatus.DEGRADED.value
-            if hb.status == "STOPPED":
-                w_status = ServiceStatus.STOPPED.value
+            hb_ts = _ensure_utc(hb.last_heartbeat_at)
+            hb_age = max(0.0, (now - hb_ts).total_seconds()) if hb_ts else None
+            worker_stopped = hb.status == "STOPPED"
+            worker_alive = (not worker_stopped) and (hb_age is not None and hb_age <= WORKER_HEARTBEAT_STALE_SECONDS)
+            w_status = ServiceStatus.STOPPED.value if worker_stopped else (
+                ServiceStatus.RUNNING.value if worker_alive else ServiceStatus.DEGRADED.value
+            )
             merged["research_worker"].update(
                 {
                     "status": w_status,
-                    "last_heartbeat_at": hb.last_heartbeat_at.isoformat(),
-                    "started_at": hb.started_at.isoformat(),
-                    "lag_seconds": round(hb_age, 1),
+                    "activity_state": "STOPPED" if worker_stopped else ("ACTIVE" if worker_alive else "WORKER_STALE"),
+                    "last_heartbeat_at": hb_ts.isoformat() if hb_ts else None,
+                    "started_at": (_ensure_utc(hb.started_at)).isoformat() if hb.started_at else None,
+                    "lag_seconds": round(hb_age, 1) if hb_age is not None else None,
                     "queue_depth": queued_jobs,
-                    "last_error": hb.last_error,
+                    "last_error": hb.last_error or (None if worker_alive or worker_stopped else f"Worker heartbeat stale ({int(hb_age or 0)}s)"),
+                    "data_freshness": "LIVE" if worker_alive else ("STOPPED" if worker_stopped else "STALE"),
                     "details": {
                         "worker_id": hb.worker_id,
                         "worker_state": hb.status,
@@ -383,19 +527,61 @@ class OperationalSupervisor:
                     },
                 }
             )
+        else:
+            merged["research_worker"].update(
+                {
+                    "status": ServiceStatus.DEGRADED.value,
+                    "activity_state": "AWAITING_FIRST_SUCCESS",
+                    "data_freshness": "NO_DATA_YET",
+                    "last_error": "No worker heartbeat recorded yet",
+                }
+            )
+
+        # Worker snapshot staleness
+        snap_age = None
+        if worker_snap and worker_snap.at:
+            snap_ts = _ensure_utc(worker_snap.at)
+            if snap_ts:
+                snap_age = max(0.0, (now - snap_ts).total_seconds())
+        if not worker_alive:
+            # Downgrade all worker-owned services so stale RUNNING never outlives the worker
+            for sid, sdata in merged.items():
+                if sid == "research_worker" or not sdata.get("owned_by_worker", True):
+                    continue
+                if sdata.get("status") in (ServiceStatus.RUNNING.value, ServiceStatus.DEGRADED.value):
+                    if worker_stopped:
+                        sdata["status"] = ServiceStatus.STOPPED.value
+                        sdata["activity_state"] = "STOPPED"
+                        sdata["data_freshness"] = "STOPPED"
+                    else:
+                        sdata["status"] = ServiceStatus.DEGRADED.value
+                        if sdata.get("activity_state") != "AWAITING_FIRST_SUCCESS":
+                            sdata["activity_state"] = "WORKER_STALE"
+                            sdata["data_freshness"] = "STALE"
+                        if not sdata.get("last_error"):
+                            sdata["last_error"] = "Worker heartbeat stale or missing"
+            alerts.append(
+                {
+                    "code": "STALE_WORKER_SNAPSHOT",
+                    "severity": "HIGH",
+                    "message": "Worker stopped or heartbeat stale; worker-owned services downgraded",
+                }
+            )
+        elif snap_age is not None and snap_age > WORKER_HEARTBEAT_STALE_SECONDS:
+            alerts.append(
+                {
+                    "code": "STALE_WORKER_SNAPSHOT",
+                    "severity": "WARNING",
+                    "message": f"Operations snapshot age is {int(snap_age)}s",
+                }
+            )
 
         # Sync container collector statuses when running in single-process or API mode
         if container is not None:
             tr = container.tick_recorder.status()
-            merged["tick_recorder"].update(
-                {
-                    "enabled": tr["enabled"],
-                    "status": ServiceStatus.RUNNING.value if tr["enabled"] else ServiceStatus.STOPPED.value,
-                    "last_success_at": tr["last_tick_at"] or merged["tick_recorder"].get("last_success_at"),
-                    "last_error": tr["paused_reason"] or merged["tick_recorder"].get("last_error"),
-                    "details": tr,
-                }
-            )
+            if not merged["tick_recorder"].get("last_success_at") and tr.get("last_tick_at"):
+                merged["tick_recorder"]["last_success_at"] = tr["last_tick_at"]
+            merged["tick_recorder"].setdefault("details", {}).update(tr)
             oc = container.options_collector.status()
             if not merged["options_collector"].get("last_success_at") and oc.get("last_captured_at"):
                 merged["options_collector"]["last_success_at"] = oc.get("last_captured_at")
@@ -405,22 +591,63 @@ class OperationalSupervisor:
 
         # Enrich data freshness from DB rows
         if latest_candle is not None:
-            c_age = round(max(0.0, (now - latest_candle.open_time).total_seconds()), 1)
-            merged["historical_backfill"].setdefault("details", {})["latest_candle_at"] = latest_candle.open_time.isoformat()
-            merged["historical_backfill"]["lag_seconds"] = c_age
+            c_ts = _ensure_utc(latest_candle.open_time)
+            if c_ts:
+                c_age = round(max(0.0, (now - c_ts).total_seconds()), 1)
+                merged["historical_backfill"].setdefault("details", {})["latest_candle_at"] = c_ts.isoformat()
+                merged["historical_backfill"]["last_data_at"] = c_ts.isoformat()
+                merged["historical_backfill"]["lag_seconds"] = c_age
         if latest_decision is not None:
-            merged["autonomous_research"].setdefault("details", {})["latest_decision_at"] = latest_decision.created_at.isoformat()
+            merged["autonomous_research"].setdefault("details", {})["latest_decision_at"] = (_ensure_utc(latest_decision.created_at)).isoformat()
         if latest_shadow is not None:
-            merged["shadow_observer"].setdefault("details", {})["latest_shadow_at"] = latest_shadow.created_at.isoformat()
+            merged["shadow_observer"].setdefault("details", {})["latest_shadow_at"] = (_ensure_utc(latest_shadow.created_at)).isoformat()
         if latest_opt is not None:
             merged["options_collector"].setdefault("details", {})["latest_run_status"] = latest_opt.status
         if latest_report is not None:
             merged["eod_synthesis"].setdefault("details", {})["latest_report_date"] = str(latest_report.report_date)
 
-        # Build alerts
+        # Enforce no-first-success rule & per-service stale thresholds + session-aware alerts
+        session_gated_ids = {"market_feed_rest", "market_feed_ws", "tick_recorder", "options_collector", "shadow_observer"}
+        stale_alert_codes = {
+            "market_feed_ws": "STALE_WS_MESSAGE",
+            "market_feed_rest": "STALE_REST_QUOTE",
+            "historical_backfill": "STALE_BACKFILL",
+            "options_collector": "STALE_OPTIONS_CAPTURE",
+            "news_intelligence": "STALE_NEWS_POLL",
+            "shadow_observer": "STALLED_SHADOW_OBSERVER",
+        }
+        for sid, sdata in merged.items():
+            if not sdata.get("enabled"):
+                continue
+            if sdata.get("owned_by_worker", True) and not sdata.get("last_success_at") and sdata.get("status") == ServiceStatus.RUNNING.value:
+                sdata["status"] = ServiceStatus.DEGRADED.value
+                sdata["activity_state"] = "AWAITING_FIRST_SUCCESS"
+                sdata["data_freshness"] = "NO_DATA_YET"
+            stale_after = sdata.get("stale_after_seconds")
+            last_att = _parse_iso_safe(sdata.get("last_attempt_at") or sdata.get("last_heartbeat_at"))
+            if worker_alive and stale_after and last_att is not None:
+                att_age = (now - last_att).total_seconds()
+                if att_age > stale_after:
+                    if sid in session_gated_ids and not in_mcx_session:
+                        sdata["activity_state"] = "WAITING_FOR_SESSION"
+                        sdata["data_freshness"] = "SESSION_CLOSED"
+                    else:
+                        sdata["status"] = ServiceStatus.DEGRADED.value
+                        sdata["activity_state"] = "STALE"
+                        sdata["last_error"] = f"No attempt within {stale_after}s ({int(att_age)}s elapsed)"
+                        code = stale_alert_codes.get(sid)
+                        if code:
+                            alerts.append({"code": code, "severity": "HIGH", "service_id": sid, "message": sdata["last_error"]})
+
+        # News source health breakdown (never count DISABLED as healthy)
+        healthy_sources = sum(1 for r in source_rows if r.status == "HEALTHY")
+        failed_sources = sum(1 for r in source_rows if r.status == "FAILED")
+        disabled_sources = sum(1 for r in source_rows if r.status == "DISABLED")
+        if source_rows and healthy_sources == 0:
+            alerts.append({"code": "NEWS_SOURCES_UNHEALTHY", "severity": "HIGH", "message": "Zero healthy public news sources on last poll"})
+
         usage = shutil.disk_usage(".")
         used_pct = round((usage.used / usage.total) * 100.0, 1) if usage.total else 0.0
-        alerts: list[dict[str, Any]] = []
         if used_pct >= 85.0:
             alerts.append(
                 {
@@ -429,24 +656,6 @@ class OperationalSupervisor:
                     "message": f"Host disk usage is {used_pct}%",
                 }
             )
-        if hb is not None and (now - hb.last_heartbeat_at).total_seconds() > 120:
-            alerts.append(
-                {
-                    "code": "WORKER_HEARTBEAT_STALE",
-                    "severity": "HIGH",
-                    "message": f"Worker heartbeat stale ({int((now - hb.last_heartbeat_at).total_seconds())}s)",
-                }
-            )
-        if source_rows:
-            healthy_sources = sum(1 for r in source_rows if r.status == "HEALTHY")
-            if healthy_sources == 0:
-                alerts.append(
-                    {
-                        "code": "NEWS_SOURCES_UNHEALTHY",
-                        "severity": "HIGH",
-                        "message": "Zero healthy public news sources on last poll",
-                    }
-                )
         for sid, sdata in merged.items():
             if sdata.get("status") == ServiceStatus.FAILED.value:
                 alerts.append(
@@ -469,11 +678,18 @@ class OperationalSupervisor:
 
         return {
             "checked_at": now.isoformat(),
+            "mcx_session_open": in_mcx_session,
             "safety_boundary": {
                 "trading_mode": self._settings.trading_mode.value,
                 "live_trading_enabled": self._settings.live_trading_enabled,
                 "paper_auto_execute": self._settings.paper_auto_execute,
                 "execution_allowed": False,
+            },
+            "news_sources": {
+                "total": len(source_rows),
+                "healthy": healthy_sources,
+                "failed": failed_sources,
+                "disabled": disabled_sources,
             },
             "summary": summary,
             "alerts": alerts,
@@ -558,48 +774,196 @@ async def sync_contracts_to_db(db: Database, market_port, instruments: list[str]
     return {"contracts_upserted": contracts_upserted, "expiries_upserted": expiries_upserted}
 
 
-def generate_eod_synthesis_report(db: Database, settings: Settings, instrument: str = "CRUDEOIL") -> dict[str, Any]:
-    """Generate and persist a non-executing EOD synthesis report from persisted evidence."""
-    now = timeutil.now_utc()
-    ist_date = timeutil.to_ist(now).date()
+def generate_eod_synthesis_report(
+    db: Database,
+    settings: Settings,
+    instrument: str = "CRUDEOIL",
+    *,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """Generate and persist a cutoff-safe, evidence-grounded non-executing EOD synthesis report."""
+    cutoff = _ensure_utc(as_of) or timeutil.now_utc()
+    ist_date = timeutil.to_ist(cutoff).date()
 
     with db.session() as s:
         existing = s.execute(select(DailyReportRow).where(DailyReportRow.report_date == ist_date).limit(1)).scalar_one_or_none()
         latest_pkt = s.execute(
             select(DecisionPacketRow)
-            .where(DecisionPacketRow.instrument == instrument)
-            .order_by(desc(DecisionPacketRow.created_at))
+            .where(DecisionPacketRow.instrument == instrument, DecisionPacketRow.created_at <= cutoff)
+            .order_by(desc(DecisionPacketRow.created_at), desc(DecisionPacketRow.packet_id))
+            .limit(1)
+        ).scalar_one_or_none()
+        latest_ens = s.execute(
+            select(EnsembleRunRow)
+            .where(EnsembleRunRow.instrument == instrument, EnsembleRunRow.as_of <= cutoff)
+            .order_by(desc(EnsembleRunRow.as_of), desc(EnsembleRunRow.ensemble_id))
+            .limit(1)
+        ).scalar_one_or_none()
+        latest_ml = s.execute(
+            select(ModelEvaluationRow)
+            .where(ModelEvaluationRow.computed_at <= cutoff)
+            .order_by(desc(ModelEvaluationRow.computed_at))
+            .limit(1)
+        ).scalar_one_or_none()
+        latest_opt = s.execute(
+            select(OptionsChainSnapshotRow)
+            .where(OptionsChainSnapshotRow.root == instrument, OptionsChainSnapshotRow.captured_at <= cutoff)
+            .order_by(desc(OptionsChainSnapshotRow.captured_at))
+            .limit(1)
+        ).scalar_one_or_none()
+        latest_risk = s.execute(
+            select(RiskDecisionRow)
+            .where(RiskDecisionRow.instrument == instrument, RiskDecisionRow.evaluated_at <= cutoff)
+            .order_by(desc(RiskDecisionRow.evaluated_at))
             .limit(1)
         ).scalar_one_or_none()
         recent_news = (
-            s.execute(select(NewsEventRow).order_by(desc(NewsEventRow.ingested_at)).limit(10)).scalars().all()
+            s.execute(
+                select(NewsEventRow)
+                .where(NewsEventRow.retraction_flag.is_(False), NewsEventRow.ingested_at <= cutoff)
+                .order_by(desc(NewsEventRow.ingested_at), desc(NewsEventRow.event_id))
+                .limit(20)
+            )
+            .scalars()
+            .all()
         )
-        shadow_total = int(s.execute(select(func.count()).select_from(ShadowDecisionRow)).scalar_one() or 0)
-        candle_total = int(s.execute(select(func.count()).select_from(MarketCandle)).scalar_one() or 0)
+        shadow_total = int(
+            s.execute(select(func.count()).select_from(ShadowDecisionRow).where(ShadowDecisionRow.created_at <= cutoff)).scalar_one() or 0
+        )
+        shadow_reconciled = int(
+            s.execute(
+                select(func.count())
+                .select_from(ShadowDecisionRow)
+                .where(ShadowDecisionRow.created_at <= cutoff, ShadowDecisionRow.status == "RECONCILED")
+            ).scalar_one()
+            or 0
+        )
+        candle_total = int(
+            s.execute(select(func.count()).select_from(MarketCandle).where(MarketCandle.open_time <= cutoff)).scalar_one() or 0
+        )
+
+    missing_evidence: list[str] = []
+    disagreements: list[str] = []
+    abstention_reasons: list[str] = []
+
+    agent_outputs: list[dict[str, Any]] = []
+    abstained_agents: list[str] = []
+    consensus_info: dict[str, Any] = {"direction": "NEUTRAL", "net_score": None, "agreement_ratio": None}
+    if latest_ens and isinstance(latest_ens.payload, dict):
+        ens_data = latest_ens.payload.get("ensemble") or {}
+        agent_outputs = latest_ens.payload.get("agent_outputs") or []
+        abstained_agents = [a.get("agent_id") for a in agent_outputs if a.get("status") != "OK" and a.get("agent_id")]
+        bulls = [a.get("agent_id") for a in agent_outputs if (a.get("signal") or {}).get("direction") == "BULLISH"]
+        bears = [a.get("agent_id") for a in agent_outputs if (a.get("signal") or {}).get("direction") == "BEARISH"]
+        if bulls and bears:
+            disagreements.append(f"Agent directional split: {len(bulls)} BULLISH vs {len(bears)} BEARISH")
+        consensus_info = {
+            "ensemble_id": latest_ens.ensemble_id,
+            "direction": latest_ens.direction,
+            "net_score": latest_ens.net_score,
+            "agreement_ratio": latest_ens.agreement_ratio,
+            "bullish_agents": bulls,
+            "bearish_agents": bears,
+            "abstained_agents": abstained_agents,
+        }
+    else:
+        missing_evidence.append("ensemble_run")
 
     pkt_payload = latest_pkt.payload if latest_pkt and isinstance(latest_pkt.payload, dict) else {}
-    decision = pkt_payload.get("llm_decision", {}).get("action", "NO_TRADE") if pkt_payload else "NO_TRADE"
-    reasons = pkt_payload.get("llm_decision", {}).get("reasons", []) if pkt_payload else ["Insufficient recent decision evidence"]
+    market_status = latest_pkt.market_data_status if latest_pkt else "UNAVAILABLE"
+    regime = latest_pkt.market_regime if latest_pkt else "UNKNOWN"
+    if not latest_pkt:
+        missing_evidence.append("decision_packet")
+    elif market_status != "LIVE":
+        abstention_reasons.append(f"market_data_status={market_status}")
+
+    ml_status = "NO_DEMONSTRATED_EDGE"
+    if latest_ml is None:
+        missing_evidence.append("ml_evaluation")
+    else:
+        ml_status = (latest_ml.metrics or {}).get("status", "NO_DEMONSTRATED_EDGE")
+
+    options_info: dict[str, Any] = {"available": False}
+    if latest_opt is None:
+        missing_evidence.append("options_chain_snapshot")
+    else:
+        opt_ts = _ensure_utc(latest_opt.captured_at)
+        options_info = {
+            "available": True,
+            "snapshot_id": latest_opt.snapshot_id,
+            "captured_at": opt_ts.isoformat() if opt_ts else None,
+            "pcr": latest_opt.pcr,
+            "atm_strike": latest_opt.atm_strike,
+        }
+
+    risk_info: dict[str, Any] = {"evaluated": latest_risk is not None}
+    if latest_risk is not None:
+        risk_info.update({"risk_decision_id": latest_risk.risk_decision_id, "verdict": latest_risk.verdict, "reason": latest_risk.reason})
+        if latest_risk.verdict == "BLOCK":
+            abstention_reasons.append(f"risk_blocked:{latest_risk.reason}")
+
+    if not recent_news:
+        missing_evidence.append("news_events")
+
+    if missing_evidence or abstention_reasons or disagreements:
+        decision = "NO_TRADE"
+    else:
+        decision = consensus_info.get("direction") if consensus_info.get("direction") in ("BUY", "SELL") else "NO_TRADE"
+
+    news_refs = [
+        {
+            "event_id": n.event_id,
+            "headline": sanitize_untrusted_text(n.headline)[0],
+            "source_grade": n.source_grade,
+            "verification_status": n.verification_status,
+            "ingested_at": (_ensure_utc(n.ingested_at)).isoformat() if n.ingested_at else None,
+        }
+        for n in recent_news
+    ]
+
+    evidence_inputs = {
+        "as_of": cutoff.isoformat(),
+        "instrument": instrument,
+        "packet_id": latest_pkt.packet_id if latest_pkt else None,
+        "ensemble_id": latest_ens.ensemble_id if latest_ens else None,
+        "ml_eval_id": latest_ml.id if latest_ml else None,
+        "options_snapshot_id": latest_opt.snapshot_id if latest_opt else None,
+        "risk_decision_id": latest_risk.risk_decision_id if latest_risk else None,
+        "news_event_ids": [n.event_id for n in recent_news],
+    }
+    input_hash = hashlib.sha256(json.dumps(evidence_inputs, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
     report_payload = {
         "report_id": existing.id if existing else new_id("eod"),
         "report_date_ist": str(ist_date),
-        "generated_at": now.isoformat(),
+        "as_of": cutoff.isoformat(),
+        "generated_at": timeutil.now_utc().isoformat(),
         "source_label": "EOD_SYNTHESIS",
+        "prompt_version": "eod-synthesis-v1",
+        "input_hash": input_hash,
         "instrument": instrument,
+        "canonical_symbol": latest_pkt.canonical_symbol if latest_pkt else None,
+        "security_id": latest_pkt.security_id if latest_pkt else None,
         "decision": decision,
         "execution_allowed": False,
         "trading_mode": settings.trading_mode.value,
         "live_trading_enabled": settings.live_trading_enabled,
-        "reasons": reasons,
-        "news_evidence_count": len(recent_news),
-        "news_refs": [
-            {"event_id": n.event_id, "headline": n.headline, "verification_status": n.verification_status}
-            for n in recent_news[:5]
-        ],
+        "market_regime": regime,
+        "market_data_status": market_status,
+        "consensus": consensus_info,
+        "disagreements": disagreements,
+        "missing_evidence": missing_evidence,
+        "abstention_reasons": abstention_reasons,
+        "reasons": abstention_reasons + disagreements + [f"missing:{m}" for m in missing_evidence],
+        "ml_status": ml_status,
+        "options_evidence": options_info,
+        "risk_assessment": risk_info,
+        "news_evidence_count": len(news_refs),
+        "news_refs": news_refs,
         "shadow_decisions_total": shadow_total,
+        "shadow_reconciled_total": shadow_reconciled,
         "candles_stored_total": candle_total,
-        "ml_status": "NO_DEMONSTRATED_EDGE",
+        "evidence_inputs": evidence_inputs,
     }
 
     with db.session() as s:
@@ -609,7 +973,7 @@ def generate_eod_synthesis_report(db: Database, settings: Settings, instrument: 
                     id=report_payload["report_id"],
                     report_date=ist_date,
                     payload=report_payload,
-                    created_at=now,
+                    created_at=cutoff,
                 )
             )
         else:

@@ -29,22 +29,29 @@ from services.research.jobs import (
 from services.research.phase7_validation import reconcile_shadow_outcomes
 
 
-async def run_worker(poll_seconds: float = 3.0) -> None:
+async def run_worker(
+    poll_seconds: float = 3.0,
+    *,
+    container: AppContainer | None = None,
+    stop_event: asyncio.Event | None = None,
+) -> None:
     configure_logging()
     log = get_logger("stillworks.worker")
-    container = AppContainer.create()
+    own_container = container is None
+    container = container or AppContainer.create()
     cfg = container.settings
     sup = container.supervisor
-    stop_event = asyncio.Event()
+    stop_event = stop_event or asyncio.Event()
     worker_id = f"worker-{socket.gethostname()}-{os.getpid()}"
     version = resolve_git_commit()
 
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
+    if own_container:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
 
     log.info(
         "Autonomous operations worker started: id=%s mode=%s market=%s max_concurrency=1 live_trading=%s",
@@ -56,59 +63,129 @@ async def run_worker(poll_seconds: float = 3.0) -> None:
 
     ws_client: McxWebSocketClient | None = None
     ws_task: asyncio.Task | None = None
+    seen_restart_nonces: set[str] = set()
+    backfill_inflight: set[tuple[str, str]] = set()
 
     async def _on_ws_event(event) -> None:
         freshness = event.data_status.value if event.data_status else "UNKNOWN"
+        ts_iso = event.exchange_timestamp.isoformat() if event.exchange_timestamp else None
         sup.mark_attempt(
             "market_feed_ws",
             success=True,
             data_freshness=freshness,
+            last_data_at=ts_iso,
             details={"last_symbol": event.symbol, "last_type": event.type},
         )
         if container.tick_recorder.enabled:
             await container.tick_recorder.record(event)
-            sup.mark_attempt("tick_recorder", success=True, data_freshness=freshness)
+            sup.mark_attempt("tick_recorder", success=True, data_freshness=freshness, last_data_at=ts_iso)
 
-    def _ensure_ws_task(enabled: bool) -> None:
+    async def _ensure_ws_task(enabled: bool, *, force_restart: bool = False) -> None:
         nonlocal ws_client, ws_task
         can_run = enabled and cfg.market_data_mode == "live" and cfg.has_mcx_credentials()
+        if (force_restart or not can_run) and ws_task is not None:
+            if ws_client is not None:
+                ws_client.stop()
+            ws_task.cancel()
+            try:
+                await asyncio.wait_for(ws_task, timeout=2.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+            ws_task = None
+            ws_client = None
         if can_run and (ws_task is None or ws_task.done()):
             ws_client = McxWebSocketClient(cfg, on_event=_on_ws_event)
             ws_task = asyncio.create_task(ws_client.run_forever())
-            sup.mark_attempt("market_feed_ws", success=True, details={"state": "STARTED"})
-        elif not can_run and ws_task is not None and not ws_task.done():
-            ws_task.cancel()
-            ws_task = None
-            ws_client = None
+            sup.mark_attempt("market_feed_ws", success=True, details={"state": "STARTED", "client_id": id(ws_client)})
 
+    active_job_task: asyncio.Task | None = None
+    active_job_id: str | None = None
     last_completed_id: str | None = None
     last_err: str | None = None
-    last_news_poll = -1e9
-    last_contract_sync = -1e9
-    last_backfill = -1e9
-    last_options_poll = -1e9
-    last_research_run = -1e9
-    last_shadow_obs = -1e9
-    last_shadow_rec = -1e9
-    last_rest_health = -1e9
-    last_snapshot_persist = -1e9
     last_eod_date: date | None = None
 
+    async def _run_job(job: dict) -> None:
+        nonlocal last_completed_id, last_err
+        jid = job["job_id"]
+        try:
+            await asyncio.to_thread(execute_research_job, container.db, job, worker_id)
+            last_completed_id = jid
+            last_err = None
+            log.info("Completed research job %s", jid)
+        except JobCancelledError:
+            cancel_job_at_checkpoint(container.db, jid)
+            log.info("Cancelled research job %s at checkpoint", jid)
+        except ValueError as exc:
+            last_err = f"VALIDATION_ERROR: {exc}"
+            fail_job(container.db, jid, "VALIDATION_ERROR", str(exc), retryable=False)
+            log.warning("Job %s failed validation: %s", jid, exc)
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            fail_job(container.db, jid, type(exc).__name__, str(exc), retryable=True)
+            log.warning("Job %s failed: %s", jid, last_err)
+
+    # Fair coalesced due-times (never catch-up storm)
+    next_due: dict[str, float] = {
+        "rest_health": 0.0,
+        "contract_sync": 0.0,
+        "backfill": 0.0,
+        "options": 0.0,
+        "news": 0.0,
+        "research": 0.0,
+        "shadow_obs": 0.0,
+        "shadow_rec": 0.0,
+        "snapshot": 0.0,
+    }
+
     while not stop_event.is_set():
+        # Reap completed heavy research job if finished
+        if active_job_task is not None and active_job_task.done():
+            try:
+                await active_job_task
+            except Exception as exc:
+                log.warning("Job task exception for %s: %s", active_job_id, exc)
+            active_job_task = None
+            active_job_id = None
+
+        # Claim at most 1 heavy research job at a time (runs concurrently in background task so periodic ops never starve)
+        if active_job_task is None:
+            job = claim_next_job(container.db, worker_id)
+            if job is not None:
+                active_job_id = job["job_id"]
+                log.info("Claimed research job %s (%s %s %s)", active_job_id, job["job_type"], job["instrument"], job["timeframe"])
+                active_job_task = asyncio.create_task(_run_job(job))
+
+        # Always persist worker heartbeat even while a heavy job is running
         record_worker_heartbeat(
             container.db,
             worker_id,
             version,
-            "IDLE",
-            current_job_id=None,
+            "BUSY" if active_job_task is not None else "IDLE",
+            current_job_id=active_job_id,
             last_completed_job_id=last_completed_id,
             last_error=last_err,
         )
 
-        # Apply any operator start/stop overrides persisted in DB
+        # Apply operator start/stop/restart overrides persisted in DB
+        ws_force_restart = False
         try:
             overrides = sup.load_control_overrides(container.db)
-            for sid, en in overrides.items():
+            for sid, ov in overrides.items():
+                en = bool(ov["enabled"])
+                nonce = ov.get("restart_nonce")
+                is_new_restart = bool(nonce and nonce not in seen_restart_nonces)
+                if is_new_restart:
+                    seen_restart_nonces.add(nonce)
+                    if sid == "market_feed_ws":
+                        ws_force_restart = True
+                    elif sid == "tick_recorder":
+                        container.tick_recorder.disable()
+                    elif sid == "options_collector":
+                        container.options_collector.stop()
+                        container.options_collector._seen_buckets.clear()
+                    elif sid == "shadow_observer" and container.shadow_observer:
+                        container.shadow_observer.stop()
+                        container.shadow_observer._last_attempt_at = None
                 if sid == "tick_recorder":
                     container.tick_recorder.enable() if en else container.tick_recorder.disable()
                 elif sid == "options_collector":
@@ -116,131 +193,137 @@ async def run_worker(poll_seconds: float = 3.0) -> None:
                 elif sid == "shadow_observer" and container.shadow_observer:
                     container.shadow_observer.start() if en else container.shadow_observer.stop()
                 try:
-                    sup.set_enabled(sid, en)
+                    sup.set_enabled(sid, en, restarted=is_new_restart)
                 except ValueError:
                     pass
         except Exception as exc:
             log.debug("Control override sync skipped: %s", exc)
 
-        # Claim at most 1 heavy research job at a time
-        job = claim_next_job(container.db, worker_id)
-        if job is not None:
-            jid = job["job_id"]
-            record_worker_heartbeat(container.db, worker_id, version, "BUSY", current_job_id=jid)
-            log.info("Claimed research job %s (%s %s %s)", jid, job["job_type"], job["instrument"], job["timeframe"])
-            try:
-                await asyncio.to_thread(execute_research_job, container.db, job, worker_id)
-                last_completed_id = jid
-                last_err = None
-                log.info("Completed research job %s", jid)
-            except JobCancelledError:
-                cancel_job_at_checkpoint(container.db, jid)
-                log.info("Cancelled research job %s at checkpoint", jid)
-            except ValueError as exc:
-                last_err = f"VALIDATION_ERROR: {exc}"
-                fail_job(container.db, jid, "VALIDATION_ERROR", str(exc), retryable=False)
-                log.warning("Job %s failed validation: %s", jid, exc)
-            except Exception as exc:
-                last_err = f"{type(exc).__name__}: {exc}"
-                fail_job(container.db, jid, type(exc).__name__, str(exc), retryable=True)
-                log.warning("Job %s failed: %s", jid, last_err)
-            continue
-
         now_m = loop.time()
 
-        # 1. WebSocket stream & TickRecorder supervision
-        _ensure_ws_task(sup._services["market_feed_ws"].enabled)
+        # 1. WebSocket stream supervision (single task, genuine restart support)
+        await _ensure_ws_task(sup._services["market_feed_ws"].enabled, force_restart=ws_force_restart)
 
-        # 2. MCX REST health check (every 60s)
-        if sup._services["market_feed_rest"].enabled and (now_m - last_rest_health >= 60.0):
+        # 2. MCX REST health check (bounded 15s)
+        if sup._services["market_feed_rest"].enabled and now_m >= next_due["rest_health"]:
             try:
-                h = await container.market_port.health()
+                h = await asyncio.wait_for(container.market_port.health(), timeout=15.0)
+                act = "ACTIVE" if h.session_open else "WAITING_FOR_SESSION"
                 sup.mark_attempt(
                     "market_feed_rest",
                     success=h.upstream_reachable,
                     error=None if h.upstream_reachable else "Upstream unreachable",
                     data_freshness=h.data_status.value if h.data_status else "UNKNOWN",
+                    activity_state=act,
+                    last_data_at=h.last_tick_at.isoformat() if h.last_tick_at else None,
                     lag_seconds=h.seconds_since_last_tick,
                     details={"session_open": h.session_open, "session_phase": h.session_phase, "ws": h.websocket_state},
                 )
             except Exception as exc:
                 sup.mark_attempt("market_feed_rest", success=False, error=f"{type(exc).__name__}: {exc}")
-            last_rest_health = now_m
+            next_due["rest_health"] = loop.time() + 60.0
 
-        # 3. Contract & expiry calendar sync
-        if sup._services["contract_calendar_sync"].enabled and (now_m - last_contract_sync >= cfg.contract_sync_interval_seconds):
+        # 3. Contract & expiry calendar sync (bounded 30s)
+        if sup._services["contract_calendar_sync"].enabled and now_m >= next_due["contract_sync"]:
             try:
-                res = await sync_contracts_to_db(container.db, container.market_port, cfg.watchlist)
+                res = await asyncio.wait_for(sync_contracts_to_db(container.db, container.market_port, cfg.watchlist), timeout=30.0)
                 sup.mark_attempt("contract_calendar_sync", success=True, details=res)
             except Exception as exc:
                 sup.mark_attempt("contract_calendar_sync", success=False, error=f"{type(exc).__name__}: {exc}")
-            last_contract_sync = now_m
+            next_due["contract_sync"] = loop.time() + cfg.contract_sync_interval_seconds
 
-        # 4. Scheduled incremental candle backfill (15m, 1h, 1d)
-        if sup._services["historical_backfill"].enabled and (now_m - last_backfill >= cfg.backfill_interval_seconds):
+        # 4. Scheduled incremental candle backfill (15m, 1h, 1d) with duplicate-pair guard & 60s bound
+        if sup._services["historical_backfill"].enabled and now_m >= next_due["backfill"]:
             try:
                 for inst in cfg.watchlist:
                     for tf in ("15m", "1h", "1d"):
-                        await container.backfill_service.run_backfill(instrument=inst, timeframe=tf, days_back=7)
+                        pair = (inst, tf)
+                        if pair in backfill_inflight:
+                            continue
+                        backfill_inflight.add(pair)
+                        try:
+                            await asyncio.wait_for(
+                                container.backfill_service.run_backfill(instrument=inst, timeframe=tf, days_back=7),
+                                timeout=45.0,
+                            )
+                        finally:
+                            backfill_inflight.discard(pair)
                 sup.mark_attempt("historical_backfill", success=True, details={"instruments": cfg.watchlist})
             except Exception as exc:
                 sup.mark_attempt("historical_backfill", success=False, error=f"{type(exc).__name__}: {exc}")
-            last_backfill = now_m
+            next_due["backfill"] = loop.time() + cfg.backfill_interval_seconds
 
-        # 5. Prospective options chain snapshot collection
-        if sup._services["options_collector"].enabled and (now_m - last_options_poll >= cfg.options_collector_interval_seconds):
+        # 5. Prospective options chain snapshot collection (bounded 30s)
+        if sup._services["options_collector"].enabled and now_m >= next_due["options"]:
             try:
                 results = {}
                 for inst in cfg.watchlist:
-                    results[inst] = await container.options_collector.collect_once(inst)
-                sup.mark_attempt("options_collector", success=True, details={"last_results": results})
+                    results[inst] = await asyncio.wait_for(container.options_collector.collect_once(inst), timeout=20.0)
+                all_closed = all(isinstance(v, dict) and v.get("status") == "SKIPPED_SESSION_CLOSED" for v in results.values())
+                sup.mark_attempt(
+                    "options_collector",
+                    success=True,
+                    activity_state="WAITING_FOR_SESSION" if all_closed else "ACTIVE",
+                    data_freshness="SESSION_CLOSED" if all_closed else "LIVE",
+                    details={"last_results": results},
+                )
             except Exception as exc:
                 sup.mark_attempt("options_collector", success=False, error=f"{type(exc).__name__}: {exc}")
-            last_options_poll = now_m
+            next_due["options"] = loop.time() + cfg.options_collector_interval_seconds
 
-        # 6. Public news & event intelligence poll
-        if sup._services["news_intelligence"].enabled and (now_m - last_news_poll >= cfg.news_poll_interval_seconds):
+        # 6. Public news & event intelligence poll (bounded 45s)
+        if sup._services["news_intelligence"].enabled and now_m >= next_due["news"]:
             try:
-                added = await container.poll_news()
+                added = await asyncio.wait_for(container.poll_news(), timeout=45.0)
                 sup.mark_attempt("news_intelligence", success=True, details={"last_added": added})
                 log.info("News poll completed: added=%d", added)
             except Exception as exc:
                 sup.mark_attempt("news_intelligence", success=False, error=f"{type(exc).__name__}: {exc}")
                 log.warning("News poll error: %s", type(exc).__name__)
-            last_news_poll = now_m
+            next_due["news"] = loop.time() + cfg.news_poll_interval_seconds
 
-        # 7. Autonomous non-executing research cycle (20 agents + ML + Black-76 + DeepSeek)
-        if sup._services["autonomous_research"].enabled and (now_m - last_research_run >= cfg.autonomous_research_interval_seconds):
+        # 7. Autonomous non-executing research cycle (bounded 60s)
+        if sup._services["autonomous_research"].enabled and now_m >= next_due["research"]:
             try:
                 for inst in cfg.watchlist:
-                    await container.run_research_cycle(inst)
+                    await asyncio.wait_for(container.run_research_cycle(inst), timeout=45.0)
                 sup.mark_attempt("autonomous_research", success=True, details={"instruments": cfg.watchlist})
             except Exception as exc:
                 sup.mark_attempt("autonomous_research", success=False, error=f"{type(exc).__name__}: {exc}")
-            last_research_run = now_m
+            next_due["research"] = loop.time() + cfg.autonomous_research_interval_seconds
 
-        # 8. Prospective shadow observer (strictly observe-only, zero broker calls)
-        if sup._services["shadow_observer"].enabled and container.shadow_observer and (now_m - last_shadow_obs >= cfg.shadow_observer_interval_seconds):
+        # 8. Prospective shadow observer (strictly observe-only, zero broker calls, bounded 30s)
+        if sup._services["shadow_observer"].enabled and container.shadow_observer and now_m >= next_due["shadow_obs"]:
             try:
                 obs = {}
                 for inst in cfg.watchlist:
-                    obs[inst] = await asyncio.to_thread(container.shadow_observer.observe_once, inst, "15m")
-                sup.mark_attempt("shadow_observer", success=True, details={"last_results": obs})
+                    obs[inst] = await asyncio.wait_for(
+                        asyncio.to_thread(container.shadow_observer.observe_once, inst, "15m"),
+                        timeout=20.0,
+                    )
+                all_closed = all(isinstance(v, dict) and v.get("status") == "SKIPPED_SESSION_CLOSED" for v in obs.values())
+                sup.mark_attempt(
+                    "shadow_observer",
+                    success=True,
+                    activity_state="WAITING_FOR_SESSION" if all_closed else "ACTIVE",
+                    data_freshness="SESSION_CLOSED" if all_closed else "LIVE",
+                    details={"last_results": obs},
+                )
             except Exception as exc:
                 sup.mark_attempt("shadow_observer", success=False, error=f"{type(exc).__name__}: {exc}")
-            last_shadow_obs = now_m
+            next_due["shadow_obs"] = loop.time() + cfg.shadow_observer_interval_seconds
 
-        # 9. Exact-contract closed-candle shadow outcome reconciler
-        if sup._services["shadow_reconciler"].enabled and (now_m - last_shadow_rec >= cfg.shadow_reconcile_interval_seconds):
+        # 9. Exact-contract closed-candle shadow outcome reconciler (bounded 30s)
+        if sup._services["shadow_reconciler"].enabled and now_m >= next_due["shadow_rec"]:
             try:
                 rec = {}
                 for inst in cfg.watchlist:
                     candles = container.backfill_service.load_latest_candles(instrument=inst, timeframe="15m", limit=200)
-                    rec[inst] = await asyncio.to_thread(reconcile_shadow_outcomes, container.db, candles)
+                    rec[inst] = await asyncio.wait_for(asyncio.to_thread(reconcile_shadow_outcomes, container.db, candles), timeout=20.0)
                 sup.mark_attempt("shadow_reconciler", success=True, details={"last_reconciled": rec})
             except Exception as exc:
                 sup.mark_attempt("shadow_reconciler", success=False, error=f"{type(exc).__name__}: {exc}")
-            last_shadow_rec = now_m
+            next_due["shadow_rec"] = loop.time() + cfg.shadow_reconcile_interval_seconds
 
         # 10. Scheduled EOD synthesis report (once per IST trading day after configured IST time)
         if sup._services["eod_synthesis"].enabled:
@@ -251,31 +334,39 @@ async def run_worker(poll_seconds: float = 3.0) -> None:
                 and (ist_now.hour, ist_now.minute) >= (cfg.eod_synthesis_hour_ist, cfg.eod_synthesis_minute_ist)
             ):
                 try:
-                    rep = await asyncio.to_thread(generate_eod_synthesis_report, container.db, cfg, cfg.default_instrument)
+                    rep = await asyncio.wait_for(
+                        asyncio.to_thread(generate_eod_synthesis_report, container.db, cfg, cfg.default_instrument),
+                        timeout=30.0,
+                    )
                     last_eod_date = ist_now.date()
                     sup.mark_attempt("eod_synthesis", success=True, details={"last_report_id": rep["report_id"]})
                 except Exception as exc:
                     sup.mark_attempt("eod_synthesis", success=False, error=f"{type(exc).__name__}: {exc}")
 
         # 11. Persist live operational snapshot for API/Dashboard visibility (every 15s)
-        if now_m - last_snapshot_persist >= 15.0:
+        if now_m >= next_due["snapshot"]:
             try:
                 sup.persist_worker_snapshot(container.db)
             except Exception as exc:
                 log.debug("Operations snapshot persist error: %s", exc)
-            last_snapshot_persist = now_m
+            next_due["snapshot"] = loop.time() + min(15.0, max(poll_seconds, 0.05))
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)
         except asyncio.TimeoutError:
             continue
 
-    if ws_task is not None and not ws_task.done():
-        ws_task.cancel()
+    # Graceful shutdown
+    await _ensure_ws_task(False)
+    if active_job_task is not None and not active_job_task.done():
         try:
-            await ws_task
-        except asyncio.CancelledError:
-            pass
+            await asyncio.wait_for(active_job_task, timeout=5.0)
+        except asyncio.TimeoutError:
+            active_job_task.cancel()
+            try:
+                await active_job_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
     record_worker_heartbeat(
         container.db,
@@ -286,6 +377,10 @@ async def run_worker(poll_seconds: float = 3.0) -> None:
         last_completed_job_id=last_completed_id,
         last_error=last_err,
     )
+    try:
+        sup.persist_worker_snapshot(container.db)
+    except Exception:
+        pass
     await container.market_port.aclose()
     log.info("Autonomous operations worker stopped cleanly")
 

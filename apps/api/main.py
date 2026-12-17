@@ -122,14 +122,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ------------------------------------------------------------------ news
     @app.get("/api/news/events")
-    async def news_events(_u=Depends(get_current_user)):
-        events = container.news_archive.retrieve_point_in_time(as_of=timeutil.now_utc(), limit=50)
+    async def news_events(limit: int = 50, as_of: str | None = None, _u=Depends(get_current_user)):
+        cutoff = timeutil.parse_iso(as_of.replace(" ", "+")) if as_of else timeutil.now_utc()
+        events = (
+            container.repo.query_news_events(as_of=cutoff, limit=limit)
+            if container.repo is not None
+            else container.news_archive.retrieve_point_in_time(as_of=cutoff, limit=limit)
+        )
+        if not events and container.settings.market_data_mode in ("fixture", "synthetic"):
+            events = container.news_archive.retrieve_point_in_time(as_of=cutoff, limit=limit)
         return {"events": [e.model_dump(mode="json") for e in events]}
 
     @app.post("/api/news/poll")
     async def news_poll(_u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
         added = await container.poll_news()
-        events = container.news_archive.retrieve_point_in_time(as_of=timeutil.now_utc(), limit=50)
+        events = (
+            container.repo.query_news_events(as_of=timeutil.now_utc(), limit=50)
+            if container.repo is not None
+            else container.news_archive.retrieve_point_in_time(as_of=timeutil.now_utc(), limit=50)
+        )
         return {"added": added, "total": len(events)}
 
     # ------------------------------------------------------------------ agents & decisions
@@ -139,14 +150,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/agents/status")
     async def agents_status(_u=Depends(get_current_user)):
+        persisted = container.repo.load_latest_agents_and_ensemble() if container.repo is not None else {}
         return {
             "specs": [s.model_dump(mode="json") for s in container.agent_manager.specs],
-            "latest_outputs": [o.model_dump(mode="json") for o in container.latest_agent_outputs],
-            "latest_ensemble": container.latest_ensemble.model_dump(mode="json") if container.latest_ensemble else None,
+            "latest_outputs": persisted.get("latest_outputs", []),
+            "latest_ensemble": persisted.get("latest_ensemble"),
+            "schema_version": persisted.get("schema_version", "1.0.0"),
         }
 
     @app.get("/api/decisions/latest")
     async def decisions_latest(_u=Depends(get_current_user)):
+        if container.repo is not None:
+            return container.repo.load_latest_decision_bundle()
         return {
             "scan": container.latest_scan,
             "packet": container.latest_packet.model_dump(mode="json") if container.latest_packet else None,
@@ -671,23 +686,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/system/services/{service_id}/{action}")
     async def control_system_service(service_id: str, action: str, u: AuthenticatedUser = Depends(require_role(Role.OWNER))):
+        from packages.common.ids import new_id
+        from services.operations.supervisor import RESTARTABLE_SERVICE_IDS
+
         if action not in ("start", "stop", "restart"):
             raise HTTPException(status_code=422, detail=f"Invalid action: {action}")
         if container.supervisor is None:
             raise HTTPException(status_code=503, detail="Supervisor unavailable")
+        if action == "restart" and service_id not in RESTARTABLE_SERVICE_IDS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Service '{service_id}' cannot be restarted dynamically over HTTP; restart the Docker container instead.",
+            )
         enable = action in ("start", "restart")
+        is_restart = action == "restart"
+        restart_nonce = new_id("rst") if is_restart else None
+
+        if is_restart:
+            if service_id == "tick_recorder":
+                container.tick_recorder.disable()
+                container.tick_recorder.enable()
+            elif service_id == "options_collector":
+                container.options_collector.stop()
+                container.options_collector._seen_buckets.clear()
+                container.options_collector.start()
+            elif service_id == "shadow_observer" and container.shadow_observer:
+                container.shadow_observer.stop()
+                container.shadow_observer._last_attempt_at = None
+                container.shadow_observer.start()
+        else:
+            if service_id == "tick_recorder":
+                container.tick_recorder.enable() if enable else container.tick_recorder.disable()
+            elif service_id == "options_collector":
+                container.options_collector.start() if enable else container.options_collector.stop()
+            elif service_id == "shadow_observer" and container.shadow_observer:
+                container.shadow_observer.start() if enable else container.shadow_observer.stop()
+
         try:
-            st = container.supervisor.set_enabled(service_id, enable, reason=None if enable else "Stopped by operator")
+            st = container.supervisor.set_enabled(
+                service_id,
+                enable,
+                reason=None if enable else "Stopped by operator",
+                restarted=is_restart,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
-        container.supervisor.persist_control_override(container.db, service_id, enable, actor=u.username)
-        if service_id == "tick_recorder":
-            container.tick_recorder.enable() if enable else container.tick_recorder.disable()
-        elif service_id == "options_collector":
-            container.options_collector.start() if enable else container.options_collector.stop()
-        elif service_id == "shadow_observer" and container.shadow_observer:
-            container.shadow_observer.start() if enable else container.shadow_observer.stop()
-        return {"ok": True, "action": action, "service": st.to_dict()}
+
+        container.supervisor.persist_control_override(
+            container.db,
+            service_id,
+            enable,
+            actor=u.username,
+            action=action.upper(),
+            restart_nonce=restart_nonce,
+        )
+        return {"ok": True, "action": action, "restart_nonce": restart_nonce, "service": st.to_dict()}
 
     @app.post("/api/research/eod-report")
     async def trigger_eod_report(instrument: str = "CRUDEOIL", _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):

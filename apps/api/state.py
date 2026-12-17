@@ -93,6 +93,7 @@ class AppContainer:
             archive.build_event_from_docs([doc], event_occurred_at=datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc))
 
         broker = PaperBroker(cfg)
+        repo.hydrate_news_archive(archive)
         restored = repo.load_latest_state()
         for o in reversed(restored.get("orders") or []):
             broker._orders[o.client_order_id] = o
@@ -214,7 +215,14 @@ class AppContainer:
         fv = compute_features(series.candles, symbol=symbol, depth=quote.depth, tick_size_inr=contract.tick_size_inr)
         self.latest_features = fv
 
-        news_events = self.news_archive.retrieve_point_in_time(as_of=timeutil.now_utc(), limit=10, relevant_only=True)
+        as_of_now = timeutil.now_utc()
+        news_events = (
+            self.repo.query_news_events(as_of=as_of_now, limit=10, relevant_only=True)
+            if self.repo is not None
+            else []
+        )
+        if not news_events:
+            news_events = self.news_archive.retrieve_point_in_time(as_of=as_of_now, limit=10, relevant_only=True)
         numeric_features = {k: float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None for k, v in fv.values.items()}
 
         import logging
@@ -461,6 +469,7 @@ class AppContainer:
 
         if self.repo is not None:
             self.repo.save_scan(scan_meta, started_at=started_at, finished_at=completed_at)
+            self.repo.save_ensemble_and_agents(ensemble, outputs, orch, data_status=quote.data_status.value)
             self.repo.save_packet(packet)
             self.repo.save_decision(decision, packet_id=packet.packet_id)
             if risk_dec is not None:

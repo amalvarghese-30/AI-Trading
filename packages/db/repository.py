@@ -11,14 +11,21 @@ from packages.common import timeutil
 from packages.db.base import Database
 from packages.db.models import (
     DecisionPacketRow,
+    EnsembleRunRow,
     JobRun,
     LLMDecisionRow,
+    NewsDocumentRow,
+    NewsEventRow,
     OrderRow,
     RiskDecisionRow,
 )
-from packages.schemas.decision import DecisionPacket, LLMDecision
+from packages.schemas.agents import AgentOutput
+from packages.schemas.decision import DecisionPacket, LLMDecision, OrchestrationRun
+from packages.schemas.enums import NewsCategory, Severity, SourceGrade, VerificationStatus
 from packages.schemas.execution import OrderRecord
+from packages.schemas.news import EvidenceClaim, NewsDocument, NewsEvent
 from packages.schemas.risk import RiskDecision
+from services.trader_agents.consensus import EnsembleRun
 
 log = logging.getLogger(__name__)
 
@@ -173,6 +180,241 @@ class AuditRepository:
                 )
         except Exception as exc:
             log.warning("Failed to persist order %s: %s", order.client_order_id, exc)
+
+    def save_ensemble_and_agents(
+        self,
+        ensemble: EnsembleRun,
+        outputs: list[AgentOutput],
+        orchestration: OrchestrationRun | None = None,
+        *,
+        data_status: str = "UNKNOWN",
+    ) -> None:
+        try:
+            as_of_ts = (getattr(outputs[0], "finished_at", None) or getattr(outputs[0], "started_at", None) or timeutil.now_utc()) if outputs else timeutil.now_utc()
+            d_status = data_status
+            with self._db.session() as s:
+                s.merge(
+                    EnsembleRunRow(
+                        ensemble_id=ensemble.ensemble_id,
+                        instrument=ensemble.instrument,
+                        horizon="INTRADAY_30M",
+                        as_of=as_of_ts,
+                        aggregation="weighted_consensus",
+                        net_score=ensemble.consensus_score,
+                        direction=ensemble.consensus_direction.value if hasattr(ensemble.consensus_direction, "value") else str(ensemble.consensus_direction),
+                        agreement_ratio=round(1.0 - float(ensemble.disagreement_ratio or 0.0), 4),
+                        dispersion=ensemble.disagreement_ratio,
+                        effective_participants=float(max(ensemble.total_agents - ensemble.abstained_count, 0)),
+                        veto_triggered=bool(ensemble.vetoed_by),
+                        data_status=d_status,
+                        members=[o.agent_id for o in outputs],
+                        payload={
+                            "schema_version": "1.0.0",
+                            "ensemble": ensemble.model_dump(mode="json"),
+                            "agent_outputs": [o.model_dump(mode="json") for o in outputs],
+                            "orchestration": orchestration.model_dump(mode="json") if orchestration else None,
+                        },
+                    )
+                )
+        except Exception as exc:
+            log.warning("Failed to persist ensemble %s: %s", ensemble.ensemble_id, exc)
+
+    @staticmethod
+    def _ensure_utc(dt: datetime | None) -> datetime | None:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timeutil.UTC)
+        return dt
+
+    def query_news_events(
+        self,
+        *,
+        as_of: datetime,
+        limit: int = 50,
+        relevant_only: bool = False,
+    ) -> list[NewsEvent]:
+        """Query persisted NewsEventRow records point-in-time safely."""
+        try:
+            with self._db.session() as s:
+                rows = (
+                    s.execute(
+                        select(NewsEventRow)
+                        .where(
+                            NewsEventRow.retraction_flag.is_(False),
+                            NewsEventRow.ingested_at <= as_of,
+                        )
+                        .order_by(
+                            desc(NewsEventRow.published_at),
+                            desc(NewsEventRow.ingested_at),
+                            desc(NewsEventRow.event_id),
+                        )
+                        .limit(max(limit * 4, 200))
+                    )
+                    .scalars()
+                    .all()
+                )
+            events: list[NewsEvent] = []
+            seen_ids: set[str] = set()
+            for r in rows:
+                if r.event_id in seen_ids:
+                    continue
+                first_rep = self._ensure_utc(r.first_report_at)
+                if first_rep is not None and first_rep > as_of:
+                    continue
+                commodities = list(r.commodities or [])
+                if relevant_only and not commodities:
+                    continue
+                seen_ids.add(r.event_id)
+                try:
+                    cat = NewsCategory(r.category)
+                except ValueError:
+                    cat = NewsCategory.OTHER
+                try:
+                    sev = Severity(r.severity) if r.severity else Severity.MEDIUM
+                except ValueError:
+                    sev = Severity.MEDIUM
+                try:
+                    grade = SourceGrade(r.source_grade) if r.source_grade else SourceGrade.ESTABLISHED_PUBLISHER
+                except ValueError:
+                    grade = SourceGrade.ESTABLISHED_PUBLISHER
+                try:
+                    vstat = VerificationStatus(r.verification_status)
+                except ValueError:
+                    vstat = VerificationStatus.SINGLE_SOURCE
+                events.append(
+                    NewsEvent(
+                        event_id=r.event_id,
+                        category=cat,
+                        headline=r.headline,
+                        event_occurred_at=self._ensure_utc(r.event_occurred_at),
+                        first_report_at=first_rep,
+                        published_at=self._ensure_utc(r.published_at),
+                        updated_at=self._ensure_utc(r.updated_at),
+                        ingested_at=self._ensure_utc(r.ingested_at) or timeutil.now_utc(),
+                        regions=list(r.regions or []),
+                        entities=list(r.entities or []),
+                        commodities=commodities,
+                        severity=sev,
+                        confidence=r.confidence,
+                        verification_status=vstat,
+                        source_grade=grade,
+                        independent_source_count=int(r.independent_source_count or 1),
+                        official_confirmation=bool(r.official_confirmation),
+                        retraction_flag=bool(r.retraction_flag),
+                        is_social_unverified=(grade == SourceGrade.SOCIAL_UNVERIFIED and not r.official_confirmation),
+                    )
+                )
+            events.sort(
+                key=lambda e: (
+                    bool(e.commodities),
+                    e.published_at or e.first_report_at or e.ingested_at,
+                    e.ingested_at,
+                    e.event_id,
+                ),
+                reverse=True,
+            )
+            return events[:limit]
+        except Exception as exc:
+            log.warning("Failed to query persisted news events: %s", exc)
+            return []
+
+    def hydrate_news_archive(self, archive, *, limit: int = 300) -> int:
+        """Hydrate in-memory NewsArchive from persisted DB documents & events on startup."""
+        loaded = 0
+        try:
+            with self._db.session() as s:
+                doc_rows = (
+                    s.execute(select(NewsDocumentRow).order_by(desc(NewsDocumentRow.ingested_at)).limit(limit))
+                    .scalars()
+                    .all()
+                )
+                for dr in doc_rows:
+                    try:
+                        grade = SourceGrade(dr.source_grade)
+                    except ValueError:
+                        grade = SourceGrade.ESTABLISHED_PUBLISHER
+                    doc = NewsDocument(
+                        document_id=dr.document_id,
+                        source_slug=dr.source_slug,
+                        source_grade=grade,
+                        url=dr.url,
+                        canonical_url=dr.canonical_url,
+                        title=dr.title,
+                        summary=dr.summary,
+                        language=dr.language or "en",
+                        published_at=self._ensure_utc(dr.published_at),
+                        first_seen_at=self._ensure_utc(dr.first_seen_at) or timeutil.now_utc(),
+                        fetched_at=self._ensure_utc(dr.fetched_at) or timeutil.now_utc(),
+                        article_hash=dr.article_hash,
+                        extraction_method=dr.extraction_method or "rss",
+                        is_syndicated=bool(dr.is_syndicated),
+                    )
+                    archive._docs_by_url.setdefault(doc.canonical_url, doc)
+                    archive._docs_by_hash.setdefault(doc.article_hash, doc)
+            for ev in self.query_news_events(as_of=timeutil.now_utc(), limit=limit, relevant_only=False):
+                archive._events.setdefault(ev.event_id, ev)
+                loaded += 1
+        except Exception as exc:
+            log.warning("Failed to hydrate news archive: %s", exc)
+        return loaded
+
+    def load_latest_agents_and_ensemble(self) -> dict:
+        """Return latest persisted agent outputs and ensemble directly from PostgreSQL/SQLite."""
+        try:
+            with self._db.session() as s:
+                row = s.execute(
+                    select(EnsembleRunRow)
+                    .order_by(desc(EnsembleRunRow.as_of), desc(EnsembleRunRow.ensemble_id))
+                    .limit(1)
+                ).scalar_one_or_none()
+                if row and isinstance(row.payload, dict):
+                    return {
+                        "schema_version": row.payload.get("schema_version", "1.0.0"),
+                        "latest_outputs": row.payload.get("agent_outputs") or [],
+                        "latest_ensemble": row.payload.get("ensemble"),
+                    }
+        except Exception as exc:
+            log.warning("Failed to load latest agents/ensemble: %s", exc)
+        return {"schema_version": "1.0.0", "latest_outputs": [], "latest_ensemble": None}
+
+    def load_latest_decision_bundle(self) -> dict:
+        """Return latest persisted scan, packet, decision, and orchestration on every request."""
+        out: dict = {"scan": None, "packet": None, "decision": None, "orchestration": None}
+        try:
+            with self._db.session() as s:
+                job = s.execute(
+                    select(JobRun)
+                    .where(JobRun.job_name == "research_scan")
+                    .order_by(desc(JobRun.started_at), desc(JobRun.id))
+                    .limit(1)
+                ).scalar_one_or_none()
+                if job and job.detail:
+                    out["scan"] = job.detail
+                pkt = s.execute(
+                    select(DecisionPacketRow)
+                    .order_by(desc(DecisionPacketRow.created_at), desc(DecisionPacketRow.packet_id))
+                    .limit(1)
+                ).scalar_one_or_none()
+                if pkt and pkt.payload:
+                    out["packet"] = DecisionPacket.model_validate(pkt.payload).model_dump(mode="json")
+                dec = s.execute(
+                    select(LLMDecisionRow)
+                    .order_by(desc(LLMDecisionRow.created_at), desc(LLMDecisionRow.decision_id))
+                    .limit(1)
+                ).scalar_one_or_none()
+                if dec and dec.payload:
+                    out["decision"] = LLMDecision.model_validate(dec.payload).model_dump(mode="json")
+                ens = s.execute(
+                    select(EnsembleRunRow)
+                    .order_by(desc(EnsembleRunRow.as_of), desc(EnsembleRunRow.ensemble_id))
+                    .limit(1)
+                ).scalar_one_or_none()
+                if ens and isinstance(ens.payload, dict) and ens.payload.get("orchestration"):
+                    out["orchestration"] = OrchestrationRun.model_validate(ens.payload["orchestration"]).model_dump(mode="json")
+        except Exception as exc:
+            log.warning("Failed to load latest decision bundle: %s", exc)
+        return out
 
     def load_latest_state(self) -> dict:
         out: dict = {"scan": None, "packet": None, "decision": None, "orders": []}
