@@ -129,7 +129,12 @@ class AppContainer:
             from packages.db.models import NewsDocumentRow, NewsEventRow, SourceHealthRow
 
             with self.db.session() as s:
+                seen_doc_keys: set[tuple[str, str]] = set()
                 for doc in list(self.news_archive._docs_by_url.values()):
+                    pair = (doc.source_slug, doc.article_hash)
+                    if pair in seen_doc_keys:
+                        continue
+                    seen_doc_keys.add(pair)
                     existing_doc = s.execute(
                         select(NewsDocumentRow)
                         .where(NewsDocumentRow.source_slug == doc.source_slug, NewsDocumentRow.article_hash == doc.article_hash)
