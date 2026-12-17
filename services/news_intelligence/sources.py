@@ -51,8 +51,8 @@ DEFAULT_NEWS_SOURCES: tuple[NewsSource, ...] = (
         homepage_url="https://www.rigzone.com",
         feed_url="https://www.rigzone.com/news/rss/rigzone_latest.aspx",
         access_method="rss",
-        licence_note="Public RSS feed; link & attribute Rigzone.",
-        enabled=True,
+        licence_note="Public RSS feed (anti-bot 202 on automated clients); opt-in.",
+        enabled=False,
     ),
     NewsSource(
         source_id="src_cnbc_energy",
@@ -62,8 +62,8 @@ DEFAULT_NEWS_SOURCES: tuple[NewsSource, ...] = (
         homepage_url="https://www.cnbc.com",
         feed_url="https://www.cnbc.com/id/19836768/device/rss/rss.html",
         access_method="rss",
-        licence_note="Public RSS feed; link & attribute CNBC.",
-        enabled=True,
+        licence_note="Public RSS feed (HTTP 403 on non-browser clients); opt-in.",
+        enabled=False,
     ),
     NewsSource(
         source_id="src_fxstreet",
@@ -73,8 +73,8 @@ DEFAULT_NEWS_SOURCES: tuple[NewsSource, ...] = (
         homepage_url="https://www.fxstreet.com",
         feed_url="https://www.fxstreet.com/rss/news",
         access_method="rss",
-        licence_note="Public RSS feed; link & attribute FXStreet.",
-        enabled=True,
+        licence_note="Public RSS feed (HTTP 403 on non-browser clients); opt-in.",
+        enabled=False,
     ),
     NewsSource(
         source_id="src_opec",
@@ -84,7 +84,40 @@ DEFAULT_NEWS_SOURCES: tuple[NewsSource, ...] = (
         homepage_url="https://www.opec.org",
         feed_url="https://www.opec.org/opec_web/en/press_room/28.htm",
         access_method="rss_or_html",
-        licence_note="Public OPEC press releases; attribute OPEC.",
+        licence_note="Public OPEC press releases (HTTP 403 on automated clients); opt-in.",
+        enabled=False,
+    ),
+    NewsSource(
+        source_id="src_fed_press",
+        slug="fed_press",
+        name="Federal Reserve Press Releases",
+        source_grade=SourceGrade.OFFICIAL_PRIMARY,
+        homepage_url="https://www.federalreserve.gov",
+        feed_url="https://www.federalreserve.gov/feeds/press_all.xml",
+        access_method="rss",
+        licence_note="U.S. Federal Reserve public domain RSS; attribute Federal Reserve.",
+        enabled=True,
+    ),
+    NewsSource(
+        source_id="src_rbi_press",
+        slug="rbi_press",
+        name="Reserve Bank of India (RBI) Press Releases",
+        source_grade=SourceGrade.OFFICIAL_PRIMARY,
+        homepage_url="https://www.rbi.org.in",
+        feed_url="https://www.rbi.org.in/pressreleases_rss.xml",
+        access_method="rss",
+        licence_note="Official RBI public RSS; attribute Reserve Bank of India.",
+        enabled=True,
+    ),
+    NewsSource(
+        source_id="src_et_commodities",
+        slug="et_commodities",
+        name="Economic Times India Commodities",
+        source_grade=SourceGrade.ESTABLISHED_PUBLISHER,
+        homepage_url="https://economictimes.indiatimes.com",
+        feed_url="https://economictimes.indiatimes.com/markets/commodities/rssfeeds/1808152121.cms",
+        access_method="rss",
+        licence_note="Public RSS feed; link & attribute Economic Times.",
         enabled=True,
     ),
     NewsSource(
@@ -101,10 +134,10 @@ DEFAULT_NEWS_SOURCES: tuple[NewsSource, ...] = (
     NewsSource(
         source_id="src_open_meteo",
         slug="open_meteo",
-        name="Open-Meteo Marine & Weather",
+        name="Open-Meteo Marine & Weather (Persian Gulf)",
         source_grade=SourceGrade.OFFICIAL_PRIMARY,
         homepage_url="https://open-meteo.com",
-        feed_url="https://api.open-meteo.com/v1/forecast",
+        feed_url="https://api.open-meteo.com/v1/forecast?latitude=29.3759&longitude=47.9774&current=temperature_2m,wind_speed_10m",
         access_method="json_api",
         licence_note="CC BY 4.0 open weather API.",
         enabled=True,
@@ -172,39 +205,87 @@ async def poll_official_feeds(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> int:
-    """Poll enabled RSS feeds safely and ingest new verified events."""
+    """Poll enabled public feeds safely (RSS/Atom, HTML notices, JSON API) and ingest verified events."""
 
+    import json as _json
+    import re
     import xml.etree.ElementTree as ET
     from email.utils import parsedate_to_datetime
+    from html import unescape
+    from urllib.parse import urljoin
     from packages.common import timeutil
 
     added = 0
+    source_health: dict[str, dict] = getattr(archive, "_source_health", {})
+
     for src in list_configured_sources(settings):
-        if not src.enabled or src.access_method != "rss" or not src.feed_url:
+        now_utc = timeutil.now_utc()
+        if not src.enabled or not src.feed_url:
+            source_health[src.slug] = {
+                "source_slug": src.slug,
+                "status": "DISABLED",
+                "checked_at": now_utc,
+                "error": None,
+                "added": 0,
+            }
+            continue
+        if src.access_method not in ("rss", "html", "json_api"):
+            source_health[src.slug] = {
+                "source_slug": src.slug,
+                "status": "UNSUPPORTED_METHOD",
+                "checked_at": now_utc,
+                "error": f"Unsupported access_method={src.access_method}",
+                "added": 0,
+            }
             continue
         try:
-            xml_text = await fetch_safe_feed(src.feed_url, settings=settings, transport=transport)
-            root = ET.fromstring(xml_text)
+            body_text = await fetch_safe_feed(src.feed_url, settings=settings, transport=transport)
             per_source_cap = 5 if src.slug == "gdacs_alerts" else settings.news_max_articles_per_source_per_poll
-            rss_items = root.findall(".//item")
-            atom_entries = root.findall(".//{http://www.w3.org/2005/Atom}entry") if not rss_items else []
             raw_entries: list[tuple[str, str, str, str]] = []
-            for item in rss_items[:per_source_cap]:
-                raw_entries.append((
-                    (item.findtext("title") or "").strip(),
-                    (item.findtext("link") or "").strip(),
-                    (item.findtext("description") or "").strip(),
-                    (item.findtext("pubDate") or "").strip(),
-                ))
-            ns = "{http://www.w3.org/2005/Atom}"
-            for entry in atom_entries[:per_source_cap]:
-                link_el = entry.find(f"{ns}link")
-                raw_entries.append((
-                    (entry.findtext(f"{ns}title") or "").strip(),
-                    (link_el.attrib.get("href", "") if link_el is not None else "").strip(),
-                    (entry.findtext(f"{ns}summary") or "").strip(),
-                    (entry.findtext(f"{ns}updated") or entry.findtext(f"{ns}published") or "").strip(),
-                ))
+
+            if src.access_method == "rss":
+                root = ET.fromstring(body_text)
+                rss_items = root.findall(".//item")
+                atom_entries = root.findall(".//{http://www.w3.org/2005/Atom}entry") if not rss_items else []
+                for item in rss_items[:per_source_cap]:
+                    raw_entries.append((
+                        (item.findtext("title") or "").strip(),
+                        (item.findtext("link") or "").strip(),
+                        (item.findtext("description") or "").strip(),
+                        (item.findtext("pubDate") or "").strip(),
+                    ))
+                ns = "{http://www.w3.org/2005/Atom}"
+                for entry in atom_entries[:per_source_cap]:
+                    link_el = entry.find(f"{ns}link")
+                    raw_entries.append((
+                        (entry.findtext(f"{ns}title") or "").strip(),
+                        (link_el.attrib.get("href", "") if link_el is not None else "").strip(),
+                        (entry.findtext(f"{ns}summary") or "").strip(),
+                        (entry.findtext(f"{ns}updated") or entry.findtext(f"{ns}published") or "").strip(),
+                    ))
+            elif src.access_method == "html":
+                # Extract public exchange circular links cleanly without external HTML parser deps
+                for href, text in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', body_text, re.I | re.S):
+                    clean_title = re.sub(r"<[^>]+>", " ", unescape(text)).strip()
+                    clean_title = re.sub(r"\s+", " ", clean_title)
+                    if len(clean_title) < 12:
+                        continue
+                    if any(k in (href + " " + clean_title).lower() for k in ("circular", "crude", "energy", "margin", "commodity", "expiry", "holiday")):
+                        full_url = urljoin(src.homepage_url, href)
+                        raw_entries.append((clean_title[:280], full_url, clean_title[:500], ""))
+                        if len(raw_entries) >= per_source_cap:
+                            break
+            elif src.access_method == "json_api":
+                payload = _json.loads(body_text)
+                cur = payload.get("current") or {}
+                obs_time = str(cur.get("time") or "")
+                temp = cur.get("temperature_2m")
+                wind = cur.get("wind_speed_10m")
+                if temp is not None or wind is not None:
+                    title = f"Persian Gulf Marine Weather Observation ({obs_time}): Wind {wind} km/h, Temp {temp} C"
+                    raw_entries.append((title, f"{src.feed_url}&t={obs_time}", title, obs_time))
+
+            src_added = 0
             for title, link, desc, pub_raw in raw_entries:
                 if not title or not link:
                     continue
@@ -231,8 +312,25 @@ async def poll_official_feeds(
                 if not is_dup:
                     archive.build_event_from_docs([doc], event_occurred_at=pub_dt)
                     added += 1
+                    src_added += 1
+
+            source_health[src.slug] = {
+                "source_slug": src.slug,
+                "status": "HEALTHY",
+                "checked_at": timeutil.now_utc(),
+                "error": None,
+                "added": src_added,
+            }
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("News feed poll failed for %s: %s", src.slug, exc)
+            source_health[src.slug] = {
+                "source_slug": src.slug,
+                "status": "FAILED",
+                "checked_at": timeutil.now_utc(),
+                "error": f"{type(exc).__name__}: {exc}"[:500],
+                "added": 0,
+            }
             continue
+    archive._source_health = source_health
     return added

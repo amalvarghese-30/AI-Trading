@@ -1014,6 +1014,54 @@ export function App() {
                     ))}
                   </div>
                 )}
+
+                {sysOps?.control_plane?.services && (
+                  <div className="pt-3 mt-2 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold">AUTONOMOUS OPERATIONS CONTROL PLANE</span>
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        Running: {sysOps.control_plane.summary?.running ?? 0} · Degraded: {sysOps.control_plane.summary?.degraded ?? 0} · Stopped: {sysOps.control_plane.summary?.stopped ?? 0} · Blocked: {sysOps.control_plane.summary?.blocked ?? 0} · Failed: {sysOps.control_plane.summary?.failed ?? 0}
+                      </span>
+                    </div>
+                    {(sysOps.control_plane.alerts || []).length > 0 && (
+                      <div className="space-y-1">
+                        {sysOps.control_plane.alerts.map((al: any, idx: number) => (
+                          <div key={idx} className="px-2 py-1 rounded border" style={{ borderColor: "#f59e0b", color: "#f59e0b" }}>
+                            [{al.severity}] {al.code}: {al.message}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {sysOps.control_plane.services.map((svc: any) => (
+                        <div key={svc.service_id} className="rounded border p-2 flex items-center justify-between gap-2" style={{ borderColor: "var(--border)" }}>
+                          <div className="min-w-0">
+                            <div className="font-semibold truncate">{svc.name}</div>
+                            <div className="truncate" style={{ color: "var(--text-secondary)" }}>
+                              {svc.category} · fresh={svc.data_freshness || "UNKNOWN"} {svc.lag_seconds != null ? `· lag=${svc.lag_seconds}s` : ""} {svc.last_error ? `· err=${svc.last_error}` : ""}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <StatusBadge status={svc.status} />
+                            {svc.controllable && (
+                              <button
+                                onClick={async () => {
+                                  const act = svc.enabled ? "stop" : "start";
+                                  await apiPost(`/api/system/services/${svc.service_id}/${act}`);
+                                  setSysOps(await apiGet("/api/system/operations"));
+                                }}
+                                className="px-2 py-0.5 rounded border"
+                                style={{ borderColor: "var(--border)" }}
+                              >
+                                {svc.enabled ? "Stop" : "Start"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
