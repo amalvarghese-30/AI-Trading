@@ -181,7 +181,7 @@ async def run_worker(poll_seconds: float = 3.0) -> None:
             try:
                 for inst in cfg.watchlist:
                     for tf in ("15m", "1h", "1d"):
-                        await container.backfill_service.run_backfill(inst, tf, lookback_days=7)
+                        await container.backfill_service.run_backfill(instrument=inst, timeframe=tf, days_back=7)
                 sup.mark_attempt("historical_backfill", success=True, details={"instruments": cfg.watchlist})
             except Exception as exc:
                 sup.mark_attempt("historical_backfill", success=False, error=f"{type(exc).__name__}: {exc}")
@@ -235,7 +235,7 @@ async def run_worker(poll_seconds: float = 3.0) -> None:
             try:
                 rec = {}
                 for inst in cfg.watchlist:
-                    candles = container.backfill_service.load_latest_candles(inst, "15m", limit=200)
+                    candles = container.backfill_service.load_latest_candles(instrument=inst, timeframe="15m", limit=200)
                     rec[inst] = await asyncio.to_thread(reconcile_shadow_outcomes, container.db, candles)
                 sup.mark_attempt("shadow_reconciler", success=True, details={"last_reconciled": rec})
             except Exception as exc:
