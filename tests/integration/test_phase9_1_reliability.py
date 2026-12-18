@@ -298,7 +298,7 @@ def test_11_14_eod_synthesis_cutoff_provenance_and_zero_orders(tmp_path: Path) -
     rep = generate_eod_synthesis_report(container.db, cfg, "CRUDEOIL", as_of=cutoff)
     assert rep["source_label"] == "EOD_SYNTHESIS"
     assert rep["prompt_version"] == "eod-synthesis-v1"
-    assert len(rep["input_hash"]) == 16
+    assert len(rep["input_hash"]) == 64
     assert rep["execution_allowed"] is False
     assert rep["live_trading_enabled"] is False
     assert rep["consensus"]["ensemble_id"]

@@ -25,6 +25,7 @@ from packages.db.models import (
     DailyReportRow,
     DecisionPacketRow,
     EnsembleRunRow,
+    LLMDecisionRow,
     MarketCandle,
     ModelEvaluationRow,
     NewsEventRow,
@@ -36,6 +37,7 @@ from packages.db.models import (
     SourceHealthRow,
     WorkerHeartbeatRow,
 )
+from packages.schemas.enums import RiskVerdict
 from services.news_intelligence.pipeline import sanitize_untrusted_text
 from services.market_data.contract_calendar import is_mcx_session_timestamp
 
@@ -435,19 +437,20 @@ class OperationalSupervisor:
                 )
             )
 
-    def load_control_overrides(self, db: Database) -> dict[str, dict[str, Any]]:
+    def load_control_overrides(self, db: Database, *, limit: int = 100) -> dict[str, dict[str, Any]]:
         with db.session() as s:
             rows = (
                 s.execute(
                     select(AuditLog)
                     .where(AuditLog.entity_type == "SERVICE_CONTROL")
-                    .order_by(AuditLog.at.asc())
+                    .order_by(desc(AuditLog.at), desc(AuditLog.id))
+                    .limit(limit)
                 )
                 .scalars()
                 .all()
             )
         overrides: dict[str, dict[str, Any]] = {}
-        for r in rows:
+        for r in reversed(rows):
             if r.entity_id and isinstance(r.after, dict) and "enabled" in r.after:
                 overrides[r.entity_id] = {
                     "enabled": bool(r.after["enabled"]),
@@ -774,49 +777,110 @@ async def sync_contracts_to_db(db: Database, market_port, instruments: list[str]
     return {"contracts_upserted": contracts_upserted, "expiries_upserted": expiries_upserted}
 
 
+def _norm_float(val: float | None, digits: int = 6) -> float | None:
+    if val is None:
+        return None
+    return round(float(val), digits)
+
+
 def generate_eod_synthesis_report(
     db: Database,
     settings: Settings,
     instrument: str = "CRUDEOIL",
     *,
     as_of: datetime | None = None,
+    options_max_age_seconds: int = 86_400,
 ) -> dict[str, Any]:
-    """Generate and persist a cutoff-safe, evidence-grounded non-executing EOD synthesis report."""
+    """Generate and persist a cutoff-safe, fail-closed, content-addressed non-executing EOD synthesis report."""
     cutoff = _ensure_utc(as_of) or timeutil.now_utc()
     ist_date = timeutil.to_ist(cutoff).date()
+    inst_upper = instrument.upper()
 
     with db.session() as s:
         existing = s.execute(select(DailyReportRow).where(DailyReportRow.report_date == ist_date).limit(1)).scalar_one_or_none()
         latest_pkt = s.execute(
             select(DecisionPacketRow)
-            .where(DecisionPacketRow.instrument == instrument, DecisionPacketRow.created_at <= cutoff)
+            .where(DecisionPacketRow.instrument == inst_upper, DecisionPacketRow.created_at <= cutoff)
             .order_by(desc(DecisionPacketRow.created_at), desc(DecisionPacketRow.packet_id))
             .limit(1)
         ).scalar_one_or_none()
-        latest_ens = s.execute(
-            select(EnsembleRunRow)
-            .where(EnsembleRunRow.instrument == instrument, EnsembleRunRow.as_of <= cutoff)
-            .order_by(desc(EnsembleRunRow.as_of), desc(EnsembleRunRow.ensemble_id))
-            .limit(1)
-        ).scalar_one_or_none()
-        latest_ml = s.execute(
-            select(ModelEvaluationRow)
-            .where(ModelEvaluationRow.computed_at <= cutoff)
-            .order_by(desc(ModelEvaluationRow.computed_at))
-            .limit(1)
-        ).scalar_one_or_none()
+
+        latest_dec = None
+        if latest_pkt is not None:
+            latest_dec = s.execute(
+                select(LLMDecisionRow)
+                .where(
+                    LLMDecisionRow.instrument == inst_upper,
+                    LLMDecisionRow.packet_id == latest_pkt.packet_id,
+                    LLMDecisionRow.created_at <= cutoff,
+                )
+                .order_by(desc(LLMDecisionRow.created_at), desc(LLMDecisionRow.decision_id))
+                .limit(1)
+            ).scalar_one_or_none()
+        if latest_dec is None:
+            latest_dec = s.execute(
+                select(LLMDecisionRow)
+                .where(LLMDecisionRow.instrument == inst_upper, LLMDecisionRow.created_at <= cutoff)
+                .order_by(desc(LLMDecisionRow.created_at), desc(LLMDecisionRow.decision_id))
+                .limit(1)
+            ).scalar_one_or_none()
+
+        latest_ens = None
+        if latest_pkt is not None and latest_pkt.ensemble_id:
+            latest_ens = s.execute(
+                select(EnsembleRunRow)
+                .where(
+                    EnsembleRunRow.ensemble_id == latest_pkt.ensemble_id,
+                    EnsembleRunRow.instrument == inst_upper,
+                    EnsembleRunRow.as_of <= cutoff,
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+        if latest_ens is None:
+            latest_ens = s.execute(
+                select(EnsembleRunRow)
+                .where(EnsembleRunRow.instrument == inst_upper, EnsembleRunRow.as_of <= cutoff)
+                .order_by(desc(EnsembleRunRow.as_of), desc(EnsembleRunRow.ensemble_id))
+                .limit(1)
+            ).scalar_one_or_none()
+
+        ml_candidates = (
+            s.execute(
+                select(ModelEvaluationRow)
+                .where(ModelEvaluationRow.computed_at <= cutoff)
+                .order_by(desc(ModelEvaluationRow.computed_at), desc(ModelEvaluationRow.id))
+                .limit(10)
+            )
+            .scalars()
+            .all()
+        )
         latest_opt = s.execute(
             select(OptionsChainSnapshotRow)
-            .where(OptionsChainSnapshotRow.root == instrument, OptionsChainSnapshotRow.captured_at <= cutoff)
-            .order_by(desc(OptionsChainSnapshotRow.captured_at))
+            .where(OptionsChainSnapshotRow.root == inst_upper, OptionsChainSnapshotRow.captured_at <= cutoff)
+            .order_by(desc(OptionsChainSnapshotRow.captured_at), desc(OptionsChainSnapshotRow.snapshot_id))
             .limit(1)
         ).scalar_one_or_none()
-        latest_risk = s.execute(
-            select(RiskDecisionRow)
-            .where(RiskDecisionRow.instrument == instrument, RiskDecisionRow.evaluated_at <= cutoff)
-            .order_by(desc(RiskDecisionRow.evaluated_at))
-            .limit(1)
-        ).scalar_one_or_none()
+
+        # Risk decision MUST match instrument, cutoff, and latest_dec.decision_id when latest_dec exists
+        if latest_dec is not None:
+            latest_risk = s.execute(
+                select(RiskDecisionRow)
+                .where(
+                    RiskDecisionRow.instrument == inst_upper,
+                    RiskDecisionRow.decision_id == latest_dec.decision_id,
+                    RiskDecisionRow.evaluated_at <= cutoff,
+                )
+                .order_by(desc(RiskDecisionRow.evaluated_at), desc(RiskDecisionRow.risk_decision_id))
+                .limit(1)
+            ).scalar_one_or_none()
+        else:
+            latest_risk = s.execute(
+                select(RiskDecisionRow)
+                .where(RiskDecisionRow.instrument == inst_upper, RiskDecisionRow.evaluated_at <= cutoff)
+                .order_by(desc(RiskDecisionRow.evaluated_at), desc(RiskDecisionRow.risk_decision_id))
+                .limit(1)
+            ).scalar_one_or_none()
+
         recent_news = (
             s.execute(
                 select(NewsEventRow)
@@ -828,87 +892,209 @@ def generate_eod_synthesis_report(
             .all()
         )
         shadow_total = int(
-            s.execute(select(func.count()).select_from(ShadowDecisionRow).where(ShadowDecisionRow.created_at <= cutoff)).scalar_one() or 0
+            s.execute(
+                select(func.count())
+                .select_from(ShadowDecisionRow)
+                .where(ShadowDecisionRow.instrument == inst_upper, ShadowDecisionRow.created_at <= cutoff)
+            ).scalar_one()
+            or 0
         )
         shadow_reconciled = int(
             s.execute(
                 select(func.count())
                 .select_from(ShadowDecisionRow)
-                .where(ShadowDecisionRow.created_at <= cutoff, ShadowDecisionRow.status == "RECONCILED")
+                .where(
+                    ShadowDecisionRow.instrument == inst_upper,
+                    ShadowDecisionRow.created_at <= cutoff,
+                    ShadowDecisionRow.status == "RECONCILED",
+                )
             ).scalar_one()
             or 0
         )
         candle_total = int(
-            s.execute(select(func.count()).select_from(MarketCandle).where(MarketCandle.open_time <= cutoff)).scalar_one() or 0
+            s.execute(
+                select(func.count())
+                .select_from(MarketCandle)
+                .where(MarketCandle.symbol == inst_upper, MarketCandle.open_time <= cutoff)
+            ).scalar_one()
+            or 0
         )
+
+    # Filter ML evaluation for instrument compatibility (reject explicit mismatch like CRUDEOILM vs CRUDEOIL)
+    import re
+    other_inst = "CRUDEOILM" if inst_upper == "CRUDEOIL" else "CRUDEOIL"
+    latest_ml = None
+    for cand in ml_candidates:
+        lbl = (cand.dataset_label or "").upper()
+        has_inst = bool(re.search(rf"(?<![A-Z]){inst_upper}(?![A-Z])", lbl))
+        has_other = bool(re.search(rf"(?<![A-Z]){other_inst}(?![A-Z])", lbl))
+        if has_other and not has_inst:
+            continue
+        latest_ml = cand
+        break
 
     missing_evidence: list[str] = []
     disagreements: list[str] = []
     abstention_reasons: list[str] = []
+    blockers: list[str] = []
+    cutoff_validation: dict[str, dict[str, Any]] = {}
 
+    def _rec_val(key: str, ts: datetime | None, included: bool, reason: str | None = None) -> None:
+        ts_utc = _ensure_utc(ts)
+        cutoff_validation[key] = {
+            "as_of": cutoff.isoformat(),
+            "timestamp": ts_utc.isoformat() if ts_utc else None,
+            "age_seconds": round((cutoff - ts_utc).total_seconds(), 3) if ts_utc else None,
+            "included": included,
+            "exclusion_reason": reason,
+        }
+
+    # 1. Ensemble & 20 agents
     agent_outputs: list[dict[str, Any]] = []
-    abstained_agents: list[str] = []
     consensus_info: dict[str, Any] = {"direction": "NEUTRAL", "net_score": None, "agreement_ratio": None}
     if latest_ens and isinstance(latest_ens.payload, dict):
-        ens_data = latest_ens.payload.get("ensemble") or {}
+        _rec_val("ensemble_run", latest_ens.as_of, True)
         agent_outputs = latest_ens.payload.get("agent_outputs") or []
-        abstained_agents = [a.get("agent_id") for a in agent_outputs if a.get("status") != "OK" and a.get("agent_id")]
-        bulls = [a.get("agent_id") for a in agent_outputs if (a.get("signal") or {}).get("direction") == "BULLISH"]
-        bears = [a.get("agent_id") for a in agent_outputs if (a.get("signal") or {}).get("direction") == "BEARISH"]
+        abstained_agents = sorted([a.get("agent_id") for a in agent_outputs if a.get("status") != "OK" and a.get("agent_id")])
+        bulls = sorted([a.get("agent_id") for a in agent_outputs if (a.get("signal") or {}).get("direction") == "BULLISH"])
+        bears = sorted([a.get("agent_id") for a in agent_outputs if (a.get("signal") or {}).get("direction") == "BEARISH"])
         if bulls and bears:
             disagreements.append(f"Agent directional split: {len(bulls)} BULLISH vs {len(bears)} BEARISH")
+            blockers.append("agent_disagreement")
         consensus_info = {
             "ensemble_id": latest_ens.ensemble_id,
             "direction": latest_ens.direction,
-            "net_score": latest_ens.net_score,
-            "agreement_ratio": latest_ens.agreement_ratio,
+            "net_score": _norm_float(latest_ens.net_score),
+            "agreement_ratio": _norm_float(latest_ens.agreement_ratio),
             "bullish_agents": bulls,
             "bearish_agents": bears,
             "abstained_agents": abstained_agents,
         }
     else:
+        _rec_val("ensemble_run", None, False, "missing_before_cutoff")
         missing_evidence.append("ensemble_run")
+        blockers.append("missing:ensemble_run")
 
-    pkt_payload = latest_pkt.payload if latest_pkt and isinstance(latest_pkt.payload, dict) else {}
+    # 2. DecisionPacket & LLMDecision
     market_status = latest_pkt.market_data_status if latest_pkt else "UNAVAILABLE"
     regime = latest_pkt.market_regime if latest_pkt else "UNKNOWN"
     if not latest_pkt:
+        _rec_val("decision_packet", None, False, "missing_before_cutoff")
         missing_evidence.append("decision_packet")
-    elif market_status != "LIVE":
-        abstention_reasons.append(f"market_data_status={market_status}")
-
-    ml_status = "NO_DEMONSTRATED_EDGE"
-    if latest_ml is None:
-        missing_evidence.append("ml_evaluation")
+        blockers.append("missing:decision_packet")
     else:
-        ml_status = (latest_ml.metrics or {}).get("status", "NO_DEMONSTRATED_EDGE")
+        _rec_val("decision_packet", latest_pkt.created_at, True)
+        if market_status != "LIVE":
+            abstention_reasons.append(f"market_data_status={market_status}")
+            blockers.append(f"market_data_status:{market_status}")
+    _rec_val("llm_decision", latest_dec.created_at if latest_dec else None, latest_dec is not None, None if latest_dec else "missing_before_cutoff")
 
+    # 3. ML Edge Release Gate (NO_DEMONSTRATED_EDGE is a hard blocker)
+    ml_info: dict[str, Any] = {"available": False, "ml_status": "MISSING"}
+    if latest_ml is None:
+        _rec_val("ml_evaluation", None, False, "missing_before_cutoff")
+        missing_evidence.append("ml_evaluation")
+        blockers.append("missing:ml_evaluation")
+        ml_status = "MISSING"
+    else:
+        _rec_val("ml_evaluation", latest_ml.computed_at, True)
+        metrics_dict = latest_ml.metrics or {}
+        ml_status = str(metrics_dict.get("model_status") or metrics_dict.get("status") or "UNKNOWN")
+        ml_info = {
+            "available": True,
+            "eval_id": latest_ml.id,
+            "model_id": latest_ml.model_id,
+            "dataset_label": latest_ml.dataset_label,
+            "evaluation_type": latest_ml.evaluation_type,
+            "sample_size": latest_ml.sample_size,
+            "computed_at": (_ensure_utc(latest_ml.computed_at)).isoformat() if latest_ml.computed_at else None,
+            "ml_status": ml_status,
+            "metrics_summary": {k: _norm_float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v for k, v in metrics_dict.items()},
+        }
+        if ml_status != "EDGE_DEMONSTRATED":
+            abstention_reasons.append(f"ml_gate:{ml_status}")
+            blockers.append(f"ml_gate:{ml_status}")
+
+    # 4. Options Snapshot & Contract/Freshness Validation
     options_info: dict[str, Any] = {"available": False}
     if latest_opt is None:
+        _rec_val("options_chain_snapshot", None, False, "missing_before_cutoff")
         missing_evidence.append("options_chain_snapshot")
+        blockers.append("missing:options_chain_snapshot")
     else:
         opt_ts = _ensure_utc(latest_opt.captured_at)
+        opt_age = (cutoff - opt_ts).total_seconds() if opt_ts else 0.0
+        expiry_mismatch = bool(latest_pkt and latest_pkt.expiry and latest_opt.expiry and latest_opt.expiry != latest_pkt.expiry)
+        opt_stale = opt_age > options_max_age_seconds
+        _rec_val("options_chain_snapshot", opt_ts, not expiry_mismatch and not opt_stale, "expiry_mismatch" if expiry_mismatch else ("stale_snapshot" if opt_stale else None))
         options_info = {
             "available": True,
             "snapshot_id": latest_opt.snapshot_id,
+            "expiry": latest_opt.expiry,
             "captured_at": opt_ts.isoformat() if opt_ts else None,
-            "pcr": latest_opt.pcr,
-            "atm_strike": latest_opt.atm_strike,
+            "pcr": _norm_float(latest_opt.pcr),
+            "atm_strike": _norm_float(latest_opt.atm_strike),
+            "data_status": latest_opt.data_status,
+        }
+        if opt_stale:
+            abstention_reasons.append(f"options_snapshot_stale:{int(opt_age)}s")
+            blockers.append("options_snapshot_stale")
+
+    # 5. Risk Gate (ONLY RiskVerdict.PASS with authentic_market_data=True & is_simulation=False satisfies gate)
+    risk_info: dict[str, Any] = {"evaluated": False, "risk_status_category": "NOT_EVALUATED"}
+    if latest_risk is None:
+        _rec_val("risk_decision", None, False, "missing_matching_risk_decision")
+        missing_evidence.append("risk_decision")
+        blockers.append("missing:risk_decision")
+    else:
+        _rec_val("risk_decision", latest_risk.evaluated_at, True)
+        verdict_str = str(latest_risk.verdict or "").upper()
+        clean_reason = sanitize_untrusted_text(latest_risk.reason or "")[0]
+        if verdict_str == RiskVerdict.PASS.value:
+            risk_cat = "PASS"
+        elif verdict_str == RiskVerdict.BLOCK.value:
+            risk_cat = "BLOCK"
+            abstention_reasons.append(f"risk_blocked:{clean_reason}")
+            blockers.append("risk_blocked")
+        elif verdict_str == RiskVerdict.REVIEW_REQUIRED.value:
+            risk_cat = "REVIEW_REQUIRED"
+            abstention_reasons.append(f"risk_review_required:{clean_reason}")
+            blockers.append("risk_review_required")
+        else:
+            risk_cat = "UNKNOWN"
+            abstention_reasons.append(f"risk_verdict_invalid:{verdict_str}")
+            blockers.append("risk_verdict_invalid")
+
+        if not latest_risk.authentic_market_data:
+            abstention_reasons.append("risk_non_authentic_market_data")
+            blockers.append("risk_non_authentic_market_data")
+        if latest_risk.is_simulation:
+            abstention_reasons.append("risk_simulation_only")
+            blockers.append("risk_simulation_only")
+
+        risk_info = {
+            "evaluated": True,
+            "risk_decision_id": latest_risk.risk_decision_id,
+            "decision_id": latest_risk.decision_id,
+            "verdict": verdict_str,
+            "risk_status_category": risk_cat,
+            "policy_version": latest_risk.policy_version,
+            "engine_version": latest_risk.engine_version,
+            "evaluated_at": (_ensure_utc(latest_risk.evaluated_at)).isoformat() if latest_risk.evaluated_at else None,
+            "authentic_market_data": bool(latest_risk.authentic_market_data),
+            "is_simulation": bool(latest_risk.is_simulation),
+            "failed_rules": [sanitize_untrusted_text(str(x))[0] for x in (latest_risk.failed_rules or [])],
+            "review_rules": [sanitize_untrusted_text(str(x))[0] for x in (latest_risk.review_rules or [])],
+            "reason": clean_reason,
         }
 
-    risk_info: dict[str, Any] = {"evaluated": latest_risk is not None}
-    if latest_risk is not None:
-        risk_info.update({"risk_decision_id": latest_risk.risk_decision_id, "verdict": latest_risk.verdict, "reason": latest_risk.reason})
-        if latest_risk.verdict == "BLOCK":
-            abstention_reasons.append(f"risk_blocked:{latest_risk.reason}")
-
+    # 6. News Evidence
     if not recent_news:
+        _rec_val("news_events", None, False, "missing_before_cutoff")
         missing_evidence.append("news_events")
-
-    if missing_evidence or abstention_reasons or disagreements:
-        decision = "NO_TRADE"
+        blockers.append("missing:news_events")
     else:
-        decision = consensus_info.get("direction") if consensus_info.get("direction") in ("BUY", "SELL") else "NO_TRADE"
+        _rec_val("news_events", recent_news[0].ingested_at, True)
 
     news_refs = [
         {
@@ -916,22 +1102,59 @@ def generate_eod_synthesis_report(
             "headline": sanitize_untrusted_text(n.headline)[0],
             "source_grade": n.source_grade,
             "verification_status": n.verification_status,
+            "relevance_scope": "instrument" if inst_upper in (n.commodities or []) else ("commodity" if n.commodities else "broad_macro"),
+            "commodities": list(n.commodities or []),
             "ingested_at": (_ensure_utc(n.ingested_at)).isoformat() if n.ingested_at else None,
         }
         for n in recent_news
     ]
 
-    evidence_inputs = {
+    # 7. Calculate decision ONLY after all eligibility gates & blockers
+    if missing_evidence or abstention_reasons or disagreements or blockers:
+        decision = "NO_TRADE"
+    else:
+        decision = consensus_info.get("direction") if consensus_info.get("direction") in ("BUY", "SELL") else "NO_TRADE"
+
+    # 8. Content-addressed canonical evidence snapshot + full 64-char SHA-256
+    canonical_snapshot = {
+        "canonical_schema_version": "eod-evidence-v2",
+        "prompt_version": "eod-synthesis-v1",
         "as_of": cutoff.isoformat(),
-        "instrument": instrument,
-        "packet_id": latest_pkt.packet_id if latest_pkt else None,
-        "ensemble_id": latest_ens.ensemble_id if latest_ens else None,
-        "ml_eval_id": latest_ml.id if latest_ml else None,
-        "options_snapshot_id": latest_opt.snapshot_id if latest_opt else None,
-        "risk_decision_id": latest_risk.risk_decision_id if latest_risk else None,
-        "news_event_ids": [n.event_id for n in recent_news],
+        "instrument": inst_upper,
+        "packet": {
+            "packet_id": latest_pkt.packet_id,
+            "canonical_symbol": latest_pkt.canonical_symbol,
+            "security_id": latest_pkt.security_id,
+            "expiry": latest_pkt.expiry,
+            "market_data_status": latest_pkt.market_data_status,
+            "market_regime": latest_pkt.market_regime,
+            "created_at": (_ensure_utc(latest_pkt.created_at)).isoformat() if latest_pkt.created_at else None,
+        } if latest_pkt else None,
+        "decision_record": {
+            "decision_id": latest_dec.decision_id,
+            "decision": latest_dec.decision,
+            "created_at": (_ensure_utc(latest_dec.created_at)).isoformat() if latest_dec.created_at else None,
+        } if latest_dec else None,
+        "consensus": consensus_info,
+        "agent_outputs_summary": [
+            {
+                "agent_id": a.get("agent_id"),
+                "status": a.get("status"),
+                "direction": (a.get("signal") or {}).get("direction"),
+                "confidence": _norm_float((a.get("signal") or {}).get("confidence")),
+            }
+            for a in sorted(agent_outputs, key=lambda x: str(x.get("agent_id") or ""))
+        ],
+        "ml_evaluation": ml_info,
+        "options_evidence": options_info,
+        "risk_assessment": risk_info,
+        "news_refs": news_refs,
+        "shadow_summary": {"total": shadow_total, "reconciled": shadow_reconciled},
+        "candles_stored_total": candle_total,
     }
-    input_hash = hashlib.sha256(json.dumps(evidence_inputs, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    input_hash = hashlib.sha256(
+        json.dumps(canonical_snapshot, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
 
     report_payload = {
         "report_id": existing.id if existing else new_id("eod"),
@@ -940,8 +1163,9 @@ def generate_eod_synthesis_report(
         "generated_at": timeutil.now_utc().isoformat(),
         "source_label": "EOD_SYNTHESIS",
         "prompt_version": "eod-synthesis-v1",
+        "canonical_schema_version": "eod-evidence-v2",
         "input_hash": input_hash,
-        "instrument": instrument,
+        "instrument": inst_upper,
         "canonical_symbol": latest_pkt.canonical_symbol if latest_pkt else None,
         "security_id": latest_pkt.security_id if latest_pkt else None,
         "decision": decision,
@@ -954,8 +1178,11 @@ def generate_eod_synthesis_report(
         "disagreements": disagreements,
         "missing_evidence": missing_evidence,
         "abstention_reasons": abstention_reasons,
+        "blockers": blockers,
         "reasons": abstention_reasons + disagreements + [f"missing:{m}" for m in missing_evidence],
+        "cutoff_validation": cutoff_validation,
         "ml_status": ml_status,
+        "ml_evaluation": ml_info,
         "options_evidence": options_info,
         "risk_assessment": risk_info,
         "news_evidence_count": len(news_refs),
@@ -963,7 +1190,7 @@ def generate_eod_synthesis_report(
         "shadow_decisions_total": shadow_total,
         "shadow_reconciled_total": shadow_reconciled,
         "candles_stored_total": candle_total,
-        "evidence_inputs": evidence_inputs,
+        "evidence_inputs": canonical_snapshot,
     }
 
     with db.session() as s:
