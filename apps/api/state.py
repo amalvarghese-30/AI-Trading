@@ -386,6 +386,8 @@ class AppContainer:
             stop_pts = 6.0 if contract.contract_size_barrels >= 100 else 10.0
             stop_px = (ref_px - stop_pts) if side == OrderSide.BUY else (ref_px + stop_pts)
             target_px = (ref_px + stop_pts * 3.0) if side == OrderSide.BUY else (ref_px - stop_pts * 3.0)
+            open_pos_list = await self.paper_broker.get_positions()
+            has_same_side_open = any(p.instrument == symbol and p.side == side and p.lots > 0 for p in open_pos_list)
             r_ctx = RiskContext(
                 instrument=symbol,
                 canonical_symbol=contract.canonical_symbol,
@@ -402,6 +404,7 @@ class AppContainer:
                 spread_ticks=quote.spread_ticks,
                 proposed_stop=stop_px,
                 proposed_target=target_px,
+                open_positions=len(open_pos_list),
                 kill_switch_active=self.settings.kill_switch_enabled,
             )
             risk_dec = self.risk_engine.evaluate(
@@ -420,6 +423,7 @@ class AppContainer:
                 and not self.settings.live_trading_enabled
                 and risk_dec.verdict == RiskVerdict.PASS
                 and risk_dec.sizing.lots > 0
+                and not has_same_side_open
             ):
                 req = OrderRequest(
                     instrument=symbol,

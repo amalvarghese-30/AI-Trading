@@ -713,6 +713,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             elif service_id == "shadow_observer" and container.shadow_observer:
                 container.shadow_observer.stop()
                 container.shadow_observer._last_attempt_at = None
+                container.shadow_observer._last_attempt_by_instrument.clear()
                 container.shadow_observer.start()
         else:
             if service_id == "tick_recorder":

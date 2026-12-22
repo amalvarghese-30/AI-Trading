@@ -392,6 +392,7 @@ class ProspectiveShadowObserver:
         self._observed_count = 0
         self._abstained_count = 0
         self._last_attempt_at: datetime | None = None
+        self._last_attempt_by_instrument: dict[str, datetime] = {}
         self._last_observed_at: datetime | None = None
         self._last_outcome: str | None = None
         self._last_skip_reason: str | None = None
@@ -451,10 +452,12 @@ class ProspectiveShadowObserver:
 
         try:
             now = self._clock()
-            if respect_interval and not force and self._last_attempt_at is not None:
-                elapsed = (now - self._last_attempt_at).total_seconds()
+            inst_key = instrument.upper()
+            last_inst_attempt = self._last_attempt_by_instrument.get(inst_key)
+            if respect_interval and not force and last_inst_attempt is not None:
+                elapsed = (now - last_inst_attempt).total_seconds()
                 if elapsed < self._interval_seconds:
-                    next_eligible = (self._last_attempt_at + timedelta(seconds=self._interval_seconds)).isoformat()
+                    next_eligible = (last_inst_attempt + timedelta(seconds=self._interval_seconds)).isoformat()
                     self._last_outcome = "SKIPPED_INTERVAL"
                     self._last_skip_reason = f"Interval {self._interval_seconds}s not elapsed ({int(elapsed)}s)"
                     return {
@@ -464,6 +467,7 @@ class ProspectiveShadowObserver:
                     }
 
             self._last_attempt_at = now
+            self._last_attempt_by_instrument[inst_key] = now
             in_session, session_reason = is_mcx_session_timestamp(now)
             if not force and not in_session:
                 self._last_outcome = "SKIPPED_SESSION_CLOSED"

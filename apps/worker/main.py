@@ -317,23 +317,44 @@ async def run_worker(
     async def _do_shadow_obs() -> None:
         try:
             obs = {}
+            bad_statuses: list[str] = []
             for inst in cfg.watchlist:
+                active_sec_id: str | None = None
+                try:
+                    c = await asyncio.wait_for(container.contract_resolver.resolve_active(inst), timeout=per_call_timeout_s)
+                    active_sec_id = c.security_id
+                except Exception:
+                    active_sec_id = None
                 _, res = await _run_thread_bounded(
                     f"shadow_obs:{inst}",
-                    container.shadow_observer.observe_once,
-                    inst,
-                    "15m",
+                    lambda _inst=inst, _sec=active_sec_id: container.shadow_observer.observe_once(
+                        _inst,
+                        "15m",
+                        security_id=_sec,
+                    ),
                     timeout_s=per_call_timeout_s,
                 )
                 obs[inst] = res
+                if isinstance(res, dict) and res.get("status") in ("CONTRACT_AMBIGUOUS", "CONTRACT_ERROR", "CONTRACT_CONTAMINATION"):
+                    bad_statuses.append(f"{inst}:{res.get('status')}")
             all_closed = all(isinstance(v, dict) and v.get("status") == "SKIPPED_SESSION_CLOSED" for v in obs.values())
-            sup.mark_attempt(
-                "shadow_observer",
-                success=True,
-                activity_state="WAITING_FOR_SESSION" if all_closed else "ACTIVE",
-                data_freshness="SESSION_CLOSED" if all_closed else "LIVE",
-                details={"last_results": obs},
-            )
+            if bad_statuses:
+                sup.mark_attempt(
+                    "shadow_observer",
+                    success=False,
+                    error="; ".join(bad_statuses),
+                    activity_state="CONTRACT_AMBIGUOUS",
+                    data_freshness="DEGRADED",
+                    details={"last_results": obs},
+                )
+            else:
+                sup.mark_attempt(
+                    "shadow_observer",
+                    success=True,
+                    activity_state="WAITING_FOR_SESSION" if all_closed else "ACTIVE",
+                    data_freshness="SESSION_CLOSED" if all_closed else "LIVE",
+                    details={"last_results": obs},
+                )
         except Exception as exc:
             sup.mark_attempt("shadow_observer", success=False, error=f"{type(exc).__name__}: {exc}")
         finally:
@@ -396,6 +417,7 @@ async def run_worker(
                     elif sid == "shadow_observer" and container.shadow_observer:
                         container.shadow_observer.stop()
                         container.shadow_observer._last_attempt_at = None
+                        container.shadow_observer._last_attempt_by_instrument.clear()
                 if sid == "tick_recorder":
                     container.tick_recorder.enable() if en else container.tick_recorder.disable()
                 elif sid == "options_collector":

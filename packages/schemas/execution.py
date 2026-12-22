@@ -122,6 +122,7 @@ class OrderRecord(StrictModel):
     instrument: str
     canonical_symbol: str
     security_id: str
+    expiry: str = ""
     side: OrderSide
     order_type: OrderType
     lots: int
@@ -130,6 +131,8 @@ class OrderRecord(StrictModel):
     reference_price: float | None = None
     status: OrderStatus
     origin: OrderOrigin = OrderOrigin.PAPER
+    idempotency_key: str | None = None
+    risk_decision_id: str | None = None
     submitted_at: datetime | None = None
     acknowledged_at: datetime | None = None
     completed_at: datetime | None = None
