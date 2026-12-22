@@ -1529,7 +1529,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "━━━━━━━━━━━━━━━━━━━━\n"
             "🚀 Notifications are connected and working smoothly!\n"
             f"🕒 *Time:* {now_ist}\n"
-            f"🏷️ *Mode:* {container.settings.trading_mode.value} (Live Execution: OFF)\n"
+            f"🏷️ *Mode:* {container.settings.trading_mode.value} · Paper Auto-Execute: {'ON' if container.settings.paper_auto_execute else 'OFF'} · Real Money: OFF\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "💡 Try commands: `!last` · `!pnl` · `!positions` · `!price` · `!status` · `!report` · `!help`"
         )

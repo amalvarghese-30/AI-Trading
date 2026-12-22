@@ -72,7 +72,7 @@ def format_order_notification(order: dict[str, Any], *, is_auto: bool = False) -
         lines.append(f"🚫 *Reason:* {order['reject_reason']}")
     lines.extend(
         [
-            f"🏷️ *Origin:* {order.get('origin') or 'PAPER'} (Live Execution: OFF)",
+            f"🏷️ *Origin:* {order.get('origin') or 'PAPER'} · Paper Auto: ON · Real Money: OFF",
             f"🕒 *Time:* {ts_ist}",
             "━━━━━━━━━━━━━━━━━━━━",
             "💡 Reply `!last` · `!pnl` · `!report` · `!help`",
@@ -105,7 +105,7 @@ def format_market_event(event: str, quotes: list[dict[str, Any]], *, ist_now: da
         [
             "━━━━━━━━━━━━━━━━━━━━",
             f"🕒 {now_ist.strftime('%d-%b-%Y %H:%M IST')}",
-            "🏷️ Mode: PAPER · Options-Only · Live Execution: OFF",
+            "🏷️ Mode: PAPER · Paper Auto-Execute: ON · Options-Only · Real Money: OFF",
         ]
     )
     return "\n".join(lines)
@@ -306,7 +306,7 @@ class WhatsAppNotifier:
         caption = (
             f"📊 *StillWorks Daily EOD Report — {target_date_ist.isoformat()}*\n"
             f"🧾 Orders: {len(orders)} | 💰 Realized: ₹{realized:,.2f} | 💸 Fees: ₹{total_fees:,.2f}\n"
-            f"🏷️ Mode: {self._settings.trading_mode.value} (Live Execution: OFF)"
+            f"🏷️ Mode: {self._settings.trading_mode.value} · Paper Auto-Execute: {'ON' if self._settings.paper_auto_execute else 'OFF'} · Real Money: OFF"
         )
         fname = f"StillWorks_EOD_Report_{target_date_ist.isoformat()}.pdf"
         res = await self.send_pdf(pdf_bytes, fname, caption)
@@ -393,7 +393,7 @@ def handle_group_command(
                 f"• Realized P&L: *{_fmt_price(realized)}*\n"
                 f"• Fees: *{_fmt_price(fees)}*\n"
                 f"• Net P&L: *{_fmt_price(net)}*\n"
-                f"• Mode: {settings.trading_mode.value} (Live: OFF)\n"
+                f"• Mode: {settings.trading_mode.value} · Paper Auto-Execute: {'ON' if settings.paper_auto_execute else 'OFF'} · Real Money: OFF\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
                 f"📄 Send `!report {target.isoformat()}` for the full PDF."
             )
