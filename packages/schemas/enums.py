@@ -140,6 +140,13 @@ class OrderSide(StrEnum):
     SELL = "SELL"
 
 
+class PositionEffect(StrEnum):
+    OPEN_LONG = "OPEN_LONG"
+    CLOSE_LONG = "CLOSE_LONG"
+    OPEN_SHORT = "OPEN_SHORT"
+    CLOSE_SHORT = "CLOSE_SHORT"
+
+
 class OrderType(StrEnum):
     #: Deliberately small allowlist. MCX algo rules restrict order types; the
     #: allowlist is configured from verified broker/exchange documentation.

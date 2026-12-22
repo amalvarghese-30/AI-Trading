@@ -141,6 +141,15 @@ class PaperBroker(BrokerPort):
                 instrument=req.instrument,
                 canonical_symbol=req.canonical_symbol,
                 security_id=req.security_id,
+                expiry=req.expiry,
+                asset_class=req.asset_class,
+                option_type=req.option_type,
+                strike_inr=req.strike_inr,
+                trading_symbol=req.trading_symbol,
+                position_effect=req.position_effect,
+                units_per_lot=req.units_per_lot or int(contract_multiplier),
+                tick_size_inr=req.tick_size_inr or tick_size_inr,
+                exit_trigger=req.exit_trigger,
                 side=req.side,
                 order_type=req.order_type,
                 lots=req.lots,
@@ -163,13 +172,20 @@ class PaperBroker(BrokerPort):
             fill_slices = [req.lots]
 
         total_filled = 0
+        total_fees = 0.0
         for idx, slice_lots in enumerate(fill_slices):
             fee = self._compute_fee(fill_px, slice_lots, contract_multiplier)
+            total_fees += fee
             fill = FillRecord(
                 client_order_id=req.client_order_id,
                 exchange_order_id=ex_order_id,
                 instrument=req.instrument,
                 security_id=req.security_id,
+                canonical_symbol=req.canonical_symbol,
+                trading_symbol=req.trading_symbol,
+                option_type=req.option_type,
+                strike_inr=req.strike_inr,
+                position_effect=req.position_effect,
                 side=req.side,
                 lots=slice_lots,
                 price=round(fill_px, 2),
@@ -189,6 +205,15 @@ class PaperBroker(BrokerPort):
             canonical_symbol=req.canonical_symbol,
             security_id=req.security_id,
             expiry=req.expiry,
+            asset_class=req.asset_class,
+            option_type=req.option_type,
+            strike_inr=req.strike_inr,
+            trading_symbol=req.trading_symbol,
+            position_effect=req.position_effect,
+            units_per_lot=req.units_per_lot or int(contract_multiplier),
+            tick_size_inr=req.tick_size_inr or tick_size_inr,
+            fees_inr=round(total_fees, 2),
+            exit_trigger=req.exit_trigger,
             side=req.side,
             order_type=req.order_type,
             lots=req.lots,

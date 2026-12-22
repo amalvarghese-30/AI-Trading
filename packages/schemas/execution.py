@@ -11,7 +11,7 @@ from pydantic import Field, model_validator
 from packages.common import timeutil
 from packages.common.ids import new_id
 from packages.schemas.common import StrictModel
-from packages.schemas.enums import OrderOrigin, OrderSide, OrderStatus, OrderType, SCHEMA_VERSION
+from packages.schemas.enums import OrderOrigin, OrderSide, OrderStatus, OrderType, PositionEffect, SCHEMA_VERSION
 
 
 class BrokerProfile(StrictModel):
@@ -46,6 +46,15 @@ class OrderRequest(StrictModel):
     security_id: str
     exchange_segment: str = "MCX_COMM"
     expiry: str
+    asset_class: str = "option"
+    option_type: str | None = None
+    strike_inr: float | None = None
+    trading_symbol: str | None = None
+    position_effect: PositionEffect | None = None
+    units_per_lot: int | None = None
+    total_units: int | None = None
+    tick_size_inr: float | None = None
+    exit_trigger: str | None = None
     side: OrderSide
     order_type: OrderType = OrderType.LIMIT
     lots: int = Field(gt=0)
@@ -81,6 +90,10 @@ class OrderRequest(StrictModel):
                 self.security_id,
                 self.exchange_segment,
                 self.expiry,
+                self.asset_class,
+                str(self.option_type or ""),
+                f"{self.strike_inr:.2f}" if self.strike_inr is not None else "",
+                str(self.position_effect or ""),
                 str(self.side),
                 str(self.order_type),
                 str(self.lots),
@@ -123,6 +136,15 @@ class OrderRecord(StrictModel):
     canonical_symbol: str
     security_id: str
     expiry: str = ""
+    asset_class: str = "option"
+    option_type: str | None = None
+    strike_inr: float | None = None
+    trading_symbol: str | None = None
+    position_effect: PositionEffect | None = None
+    units_per_lot: int | None = None
+    tick_size_inr: float | None = None
+    fees_inr: float = 0.0
+    exit_trigger: str | None = None
     side: OrderSide
     order_type: OrderType
     lots: int
@@ -156,6 +178,11 @@ class FillRecord(StrictModel):
     exchange_order_id: str | None = None
     instrument: str
     security_id: str
+    canonical_symbol: str | None = None
+    trading_symbol: str | None = None
+    option_type: str | None = None
+    strike_inr: float | None = None
+    position_effect: PositionEffect | None = None
     side: OrderSide
     lots: int
     price: float
@@ -172,6 +199,15 @@ class PositionRecord(StrictModel):
     canonical_symbol: str
     security_id: str
     expiry: str
+    asset_class: str = "option"
+    option_type: str | None = None
+    strike_inr: float | None = None
+    trading_symbol: str | None = None
+    position_effect: PositionEffect | None = None
+    units_per_lot: int | None = None
+    realized_pnl_inr: float = 0.0
+    fees_inr: float = 0.0
+    origin: OrderOrigin = OrderOrigin.PAPER
     side: OrderSide
     lots: int
     entry_average_price: float

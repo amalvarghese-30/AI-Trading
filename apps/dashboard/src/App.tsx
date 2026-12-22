@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { apiGet, apiPost } from "./api";
-import { CandleChart } from "./components/CandleChart";
+import { CandleChart, type LiveTick } from "./components/CandleChart";
 import { StatusBadge } from "./components/StatusBadge";
 
-type ViewId = "terminal" | "options" | "agents" | "risk" | "quant" | "research_lab";
+type ViewId = "terminal" | "options" | "orders" | "portfolio" | "agents" | "risk" | "quant" | "research_lab";
 
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
@@ -48,16 +48,92 @@ export function App() {
   const [stratCmp, setStratCmp] = useState<any>(null);
   const [mlEval, setMlEval] = useState<any>(null);
 
-  // Simple Trade Ticket State
-  const [tradeKind, setTradeKind] = useState<"FUT" | "CE" | "PE">("FUT");
+  // Phase 10: Options-Only Trade Ticket & Live Stream State
+  const [tradeKind, setTradeKind] = useState<"CE" | "PE">("CE");
   const [tradeSide, setTradeSide] = useState<"BUY" | "SELL">("BUY");
+  const [positionEffect, setPositionEffect] = useState<"OPEN_LONG" | "CLOSE_LONG" | "OPEN_SHORT" | "CLOSE_SHORT">("OPEN_LONG");
   const [selectedStrike, setSelectedStrike] = useState<number | null>(null);
   const [lots, setLots] = useState<number>(1);
   const [stopPts, setStopPts] = useState<number>(10);
+  const [liveTick, setLiveTick] = useState<LiveTick | null>(null);
+  const [streamStatus, setStreamStatus] = useState<string>("RECONNECTING");
+  const [ordersData, setOrdersData] = useState<any>(null);
+  const [ordersSearch, setOrdersSearch] = useState<string>("");
+  const [orderDetail, setOrderDetail] = useState<any>(null);
+  const [portfolioData, setPortfolioData] = useState<any>(null);
+  const [walletData, setWalletData] = useState<any>(null);
+  const [calendarData, setCalendarData] = useState<any>(null);
+  const [autoStatus, setAutoStatus] = useState<any>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  // Phase 10: Live authenticated SSE stream from MCX gateway proxy (no secrets in browser)
+  useEffect(() => {
+    if (authRequired) return;
+    let es: EventSource | null = null;
+    try {
+      setStreamStatus("RECONNECTING");
+      es = new EventSource(`/api/stream/market?symbol=${encodeURIComponent(symbol)}&interval_s=3`);
+      es.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg?.type === "quote" && typeof msg.ltp === "number" && msg.ltp > 0) {
+            setStreamStatus(msg.data_status || "LIVE");
+            const tsMs = msg.exchange_timestamp ? Date.parse(msg.exchange_timestamp) : Date.now();
+            setLiveTick({
+              time_ms: Number.isFinite(tsMs) ? tsMs : Date.now(),
+              price: msg.ltp,
+              volume: msg.volume ?? null,
+              data_status: msg.data_status || "LIVE",
+            });
+          } else if (msg?.data_status) {
+            setStreamStatus(msg.data_status);
+          }
+        } catch {
+          /* ignore malformed event */
+        }
+      };
+      es.onerror = () => {
+        setStreamStatus("RECONNECTING");
+      };
+    } catch {
+      setStreamStatus("UNAVAILABLE");
+    }
+    return () => {
+      if (es) es.close();
+    };
+  }, [symbol, authRequired]);
+
+  async function loadAdminOrders(searchTerm = ordersSearch) {
+    try {
+      const q = searchTerm.trim() ? `&search=${encodeURIComponent(searchTerm.trim())}` : "";
+      const [ord, cal] = await Promise.all([
+        apiGet(`/api/orders?limit=50${q}`),
+        apiGet("/api/calendar/trades"),
+      ]);
+      setOrdersData(ord);
+      setCalendarData(cal);
+    } catch (e: any) {
+      setError(e?.message || "Failed to load orders");
+    }
+  }
+
+  async function loadPortfolio() {
+    try {
+      const [pf, wl, au] = await Promise.all([
+        apiGet("/api/portfolio/summary"),
+        apiGet("/api/wallet"),
+        apiGet("/api/automation/status"),
+      ]);
+      setPortfolioData(pf);
+      setWalletData(wl);
+      setAutoStatus(au);
+    } catch (e: any) {
+      setError(e?.message || "Failed to load portfolio");
+    }
+  }
 
   async function refreshAll() {
     setLoading(true);
@@ -152,20 +228,27 @@ export function App() {
     setError(null);
     setNotice(null);
     try {
+      if (selectedStrike == null) {
+        throw new Error("Select a valid CE or PE option strike before submitting an order.");
+      }
       const body: any = {
         instrument: symbol,
+        asset_class: "option",
+        option_type: tradeKind,
+        strike_inr: selectedStrike,
+        expiry: optionChain?.expiry || undefined,
+        security_id: selectedLeg?.security_id || undefined,
+        trading_symbol: selectedLeg?.trading_symbol || undefined,
         side: tradeSide,
+        position_effect: positionEffect,
         lots,
-        order_type: "MARKET",
+        order_type: "LIMIT",
+        limit_price: selectedLeg?.ltp || undefined,
       };
-      if (tradeKind !== "FUT" && selectedStrike != null) {
-        body.option_type = tradeKind;
-        body.strike_inr = selectedStrike;
-      }
       const res: any = await apiPost("/api/execution/paper-order", body);
       await refreshAll();
       setNotice(
-        `Paper Order ${res.status}: ${res.side} ${res.lots} lot(s) of ${res.canonical_symbol} @ ₹${res.average_fill_price ?? res.limit_price}`
+        `Paper Order ${res.status}: ${res.side} · ${res.option_type === "CE" ? "CALL (CE)" : "PUT (PE)"} ${res.lots} lot(s) of ${res.trading_symbol || res.canonical_symbol} (${res.position_effect || positionEffect}) @ ₹${res.average_fill_price ?? res.limit_price}`
       );
     } catch (e: any) {
       setError(e?.message || "Order failed");
@@ -228,19 +311,18 @@ export function App() {
   const candleList = candles?.candles || [];
   const lastBar = candleList.length ? candleList[candleList.length - 1] : null;
   const strikes = Array.from(new Set((optionChain?.legs || []).map((l: any) => l.strike_inr))).sort((a: any, b: any) => a - b) as number[];
-  const selectedLeg = tradeKind !== "FUT" && selectedStrike != null
-    ? (optionChain?.legs || []).find((l: any) => l.strike_inr === selectedStrike && l.option_type === tradeKind)
+  const effectiveStrike = selectedStrike ?? (optionChain?.atm_strike ?? (strikes[0] ?? null));
+  const selectedLeg = effectiveStrike != null
+    ? (optionChain?.legs || []).find((l: any) => l.strike_inr === effectiveStrike && l.option_type === tradeKind)
     : null;
 
-  const activePrice = tradeKind === "FUT" ? quote?.data?.ltp : selectedLeg?.ltp;
+  const activePrice = selectedLeg?.ltp;
   const targetPts = stopPts * 3;
   const maxDailyLoss = risk?.max_daily_loss_inr ?? 1000;
   const barrelSize = symbol === "CRUDEOIL" ? 100 : 10;
   const suggestedLots = Math.max(1, Math.floor(maxDailyLoss / (Math.max(stopPts, 1) * barrelSize)));
-  const tradeLabel =
-    tradeKind === "FUT"
-      ? `${symbol} FUTURES`
-      : `${symbol} ${selectedStrike ?? "--"} ${tradeKind === "CE" ? "CALL (CE)" : "PUT (PE)"}`;
+  const tradeLabel = `${tradeSide} · ${symbol} ${effectiveStrike ?? "--"} ${tradeKind === "CE" ? "CALL (CE)" : "PUT (PE)"}`;
+  const tfSeconds = timeframe === "1m" ? 60 : timeframe === "3m" ? 180 : timeframe === "5m" ? 300 : timeframe === "10m" ? 600 : timeframe === "30m" ? 1800 : timeframe === "1h" ? 3600 : timeframe === "1d" ? 86400 : 900;
 
   const latestRisk = risk?.decisions?.[0];
   const latestDec = decision?.decision;
@@ -275,14 +357,25 @@ export function App() {
 
         <nav className="hidden lg:inline-flex rounded-md p-0.5 border" style={{ background: "var(--bg-panel-alt)", borderColor: "var(--border)" }}>
           {[
-            { id: "terminal", label: "Trade Terminal" },
-            { id: "options", label: "Option Chain & Greeks" },
-            { id: "agents", label: "AI Agents & Flow" },
-            { id: "risk", label: "Risk & Ledger" },
+            { id: "terminal", label: "Live Market" },
+            { id: "options", label: "Option Chain" },
+            { id: "orders", label: "Orders" },
+            { id: "portfolio", label: "Portfolio & Wallet" },
+            { id: "agents", label: "AI Decisions" },
+            { id: "risk", label: "Risk & Automation" },
             { id: "quant", label: "Quant Lab" },
             { id: "research_lab", label: "Research Lab" },
           ].map((t) => (
-            <button key={t.id} onClick={() => setView(t.id as ViewId)} className="px-3 py-1 rounded text-xs font-semibold" style={view === t.id ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}>
+            <button
+              key={t.id}
+              onClick={() => {
+                setView(t.id as ViewId);
+                if (t.id === "orders") void loadAdminOrders();
+                if (t.id === "portfolio") void loadPortfolio();
+              }}
+              className="px-2.5 py-1 rounded text-xs font-semibold whitespace-nowrap"
+              style={view === t.id ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}
+            >
               {t.label}
             </button>
           ))}
@@ -300,14 +393,25 @@ export function App() {
       {/* Mobile Nav */}
       <div className="lg:hidden flex gap-1 p-2 border-b overflow-x-auto" style={{ background: "var(--bg-panel-alt)", borderColor: "var(--border)" }}>
         {[
-          { id: "terminal", label: "Terminal" },
+          { id: "terminal", label: "Live Market" },
           { id: "options", label: "Options" },
-          { id: "agents", label: "AI Flow" },
-          { id: "risk", label: "Risk & Orders" },
+          { id: "orders", label: "Orders" },
+          { id: "portfolio", label: "Portfolio" },
+          { id: "agents", label: "AI Decisions" },
+          { id: "risk", label: "Risk" },
           { id: "quant", label: "Quant" },
           { id: "research_lab", label: "Research Lab" },
         ].map((t) => (
-          <button key={t.id} onClick={() => setView(t.id as ViewId)} className="px-2.5 py-1 rounded text-xs font-semibold whitespace-nowrap" style={view === t.id ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}>
+          <button
+            key={t.id}
+            onClick={() => {
+              setView(t.id as ViewId);
+              if (t.id === "orders") void loadAdminOrders();
+              if (t.id === "portfolio") void loadPortfolio();
+            }}
+            className="px-2.5 py-1 rounded text-xs font-semibold whitespace-nowrap"
+            style={view === t.id ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}
+          >
             {t.label}
           </button>
         ))}
@@ -339,11 +443,11 @@ export function App() {
                   </div>
                 </div>
 
-                <CandleChart candles={candleList} theme={theme} />
+                <CandleChart candles={candleList} liveTick={liveTick} timeframeSeconds={tfSeconds} theme={theme} chartKey={`${symbol}-${timeframe}`} />
 
-                <div className="px-3.5 py-2 border-t flex flex-wrap justify-between text-[11px] mono" style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}>
-                  <span>Source: {quote?.provider || "angelone"} ({overview?.market_data_mode || "live"})</span>
-                  <span>Exchange Time: {quote?.timestamp_ist || "--"}</span>
+                <div className="px-3.5 py-2 border-t flex flex-wrap justify-between gap-2 text-[11px] mono" style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}>
+                  <span>Source: MCX Gateway ({quote?.provider || "angelone"}) · Stream: <b style={{ color: streamStatus === "LIVE" ? "#10b981" : "#f59e0b" }}>{streamStatus}</b></span>
+                  <span>Exchange Time: {quote?.timestamp_ist || "--"} · OPTIONS-ONLY EXECUTION</span>
                 </div>
               </div>
 
@@ -460,46 +564,57 @@ export function App() {
                   <span className="text-[11px] mono" style={{ color: "var(--text-secondary)" }}>Cash: ₹{execState?.funds?.available_cash_inr?.toLocaleString("en-IN") ?? "--"}</span>
                 </div>
 
-                {/* What to trade: Futures vs Call vs Put */}
-                <div className="grid grid-cols-3 gap-1.5">
+                {/* OPTIONS-ONLY: CALL (CE) vs PUT (PE) — FUTURES DISABLED */}
+                <div className="text-[10px] font-bold uppercase px-2 py-1 rounded border" style={{ borderColor: "rgba(59,130,246,0.4)", color: "#60a5fa", background: "rgba(59,130,246,0.08)" }}>
+                  Options-Only Trading · Futures Disabled
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
                   {[
-                    { id: "FUT", label: "FUTURES" },
                     { id: "CE", label: "CALL (CE)" },
                     { id: "PE", label: "PUT (PE)" },
                   ].map((k) => (
-                    <button key={k.id} onClick={() => setTradeKind(k.id as any)} className="py-1.5 rounded text-xs font-bold border" style={tradeKind === k.id ? { background: "var(--accent)", borderColor: "var(--accent)", color: "#fff" } : { background: "var(--bg-panel-alt)", borderColor: "var(--border)", color: "var(--text-secondary)" }}>
+                    <button key={k.id} onClick={() => setTradeKind(k.id as "CE" | "PE")} className="py-1.5 rounded text-xs font-bold border" style={tradeKind === k.id ? { background: "var(--accent)", borderColor: "var(--accent)", color: "#fff" } : { background: "var(--bg-panel-alt)", borderColor: "var(--border)", color: "var(--text-secondary)" }}>
                       {k.label}
                     </button>
                   ))}
                 </div>
 
-                {/* Strike Picker when Option (CE / PE) is selected */}
-                {tradeKind !== "FUT" && (
-                  <div className="space-y-1">
-                    <label className="text-xs" style={{ color: "var(--text-secondary)" }}>Option Strike (INR)</label>
-                    <select value={selectedStrike ?? ""} onChange={(e) => setSelectedStrike(Number(e.target.value))} className="w-full rounded px-2.5 py-1.5 text-xs mono border" style={{ background: "var(--bg-app)", borderColor: "var(--border)" }}>
-                      {strikes.length === 0 && <option value={7150}>7150 (Default)</option>}
-                      {strikes.map((st) => (
-                        <option key={st} value={st}>{st} {tradeKind === "CE" ? "CALL" : "PUT"}</option>
-                      ))}
-                    </select>
-                    {selectedLeg && (
-                      <div className="text-[11px] mono flex justify-between" style={{ color: "var(--text-secondary)" }}>
-                        <span>Option LTP: ₹{selectedLeg.ltp ?? "--"}</span>
-                        <span>Delta: {selectedLeg.delta ?? "--"} | IV: {selectedLeg.iv ? `${(selectedLeg.iv * 100).toFixed(1)}%` : "--"}</span>
-                      </div>
-                    )}
-                  </div>
-                )}
+                {/* Strike Picker (Option CE / PE) */}
+                <div className="space-y-1">
+                  <label className="text-xs" style={{ color: "var(--text-secondary)" }}>Option Strike (INR) · Expiry {optionChain?.expiry || "--"}</label>
+                  <select value={effectiveStrike ?? ""} onChange={(e) => setSelectedStrike(Number(e.target.value))} className="w-full rounded px-2.5 py-1.5 text-xs mono border" style={{ background: "var(--bg-app)", borderColor: "var(--border)" }}>
+                    {strikes.length === 0 && <option value="">No active option strikes loaded</option>}
+                    {strikes.map((st) => (
+                      <option key={st} value={st}>{st} {tradeKind === "CE" ? "CALL (CE)" : "PUT (PE)"}</option>
+                    ))}
+                  </select>
+                  {selectedLeg && (
+                    <div className="text-[11px] mono flex flex-wrap justify-between gap-1" style={{ color: "var(--text-secondary)" }}>
+                      <span>ID: {selectedLeg.security_id || "--"} · LTP: ₹{selectedLeg.ltp ?? "--"}</span>
+                      <span>Delta: {selectedLeg.delta ?? "--"} | IV: {selectedLeg.iv ? `${selectedLeg.iv}%` : "--"}</span>
+                    </div>
+                  )}
+                </div>
 
-                {/* BUY vs SELL */}
+                {/* BUY vs SELL (explicit Position Effect) */}
                 <div className="grid grid-cols-2 gap-2">
-                  <button onClick={() => setTradeSide("BUY")} className="py-2 rounded text-xs font-bold border" style={tradeSide === "BUY" ? { background: "var(--up)", borderColor: "var(--up)", color: "#fff" } : { background: "var(--bg-panel-alt)", borderColor: "var(--border)", color: "var(--text-secondary)" }}>
-                    BUY (LONG)
+                  <button
+                    onClick={() => { setTradeSide("BUY"); setPositionEffect("OPEN_LONG"); }}
+                    className="py-2 rounded text-xs font-bold border"
+                    style={tradeSide === "BUY" ? { background: "var(--up)", borderColor: "var(--up)", color: "#fff" } : { background: "var(--bg-panel-alt)", borderColor: "var(--border)", color: "var(--text-secondary)" }}
+                  >
+                    BUY · {tradeKind === "CE" ? "CALL (CE)" : "PUT (PE)"}
                   </button>
-                  <button onClick={() => setTradeSide("SELL")} className="py-2 rounded text-xs font-bold border" style={tradeSide === "SELL" ? { background: "var(--down)", borderColor: "var(--down)", color: "#fff" } : { background: "var(--bg-panel-alt)", borderColor: "var(--border)", color: "var(--text-secondary)" }}>
-                    SELL (SHORT)
+                  <button
+                    onClick={() => { setTradeSide("SELL"); setPositionEffect("CLOSE_LONG"); }}
+                    className="py-2 rounded text-xs font-bold border"
+                    style={tradeSide === "SELL" ? { background: "var(--down)", borderColor: "var(--down)", color: "#fff" } : { background: "var(--bg-panel-alt)", borderColor: "var(--border)", color: "var(--text-secondary)" }}
+                  >
+                    SELL · {tradeKind === "CE" ? "CALL (CE)" : "PUT (PE)"}
                   </button>
+                </div>
+                <div className="text-[10px] mono" style={{ color: "var(--text-secondary)" }}>
+                  Effect: <b>{positionEffect}</b> {positionEffect === "CLOSE_LONG" ? "(reduce-only)" : positionEffect === "OPEN_SHORT" ? "(blocked unless defined-risk)" : "(long option)"}
                 </div>
 
                 {/* Lots & Stop Loss (4-Rule Sizing) */}
@@ -524,8 +639,8 @@ export function App() {
                   </div>
                 </div>
 
-                <button onClick={placePaperTrade} disabled={loading} className="w-full py-2.5 rounded text-xs font-bold text-white" style={{ background: tradeSide === "BUY" ? "var(--up)" : "var(--down)" }}>
-                  {loading ? "Placing..." : `Place Paper ${tradeSide} (${tradeKind === "FUT" ? "FUTURES" : tradeKind})`}
+                <button onClick={placePaperTrade} disabled={loading || effectiveStrike == null} className="w-full py-2.5 rounded text-xs font-bold text-white" style={{ background: tradeSide === "BUY" ? "var(--up)" : "var(--down)" }}>
+                  {loading ? "Placing..." : `Place Paper ${tradeSide} · ${tradeKind === "CE" ? "CALL (CE)" : "PUT (PE)"}`}
                 </button>
               </div>
 
@@ -1240,6 +1355,168 @@ export function App() {
           </div>
           );
         })()}
+
+        {/* PHASE 10: ADMIN ORDERS & IST CALENDAR */}
+        {view === "orders" && (
+          <div className="space-y-4">
+            <div className="rounded-lg border p-4 flex flex-wrap items-center justify-between gap-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+              <div>
+                <h2 className="text-sm font-bold">Admin Orders &amp; Trade History (Asia/Kolkata)</h2>
+                <p className="text-xs" style={{ color: "var(--text-secondary)" }}>Server-paginated ledger with explicit Option Type, Side, Position Effect, Security ID, and audit trail.</p>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  value={ordersSearch}
+                  onChange={(e) => setOrdersSearch(e.target.value)}
+                  placeholder="Search order ID / symbol / securityId"
+                  className="px-2.5 py-1.5 rounded text-xs mono border"
+                  style={{ background: "var(--bg-app)", borderColor: "var(--border)" }}
+                />
+                <button onClick={() => void loadAdminOrders()} className="px-3 py-1.5 rounded text-xs font-bold text-white" style={{ background: "var(--accent)" }}>
+                  Refresh Orders
+                </button>
+              </div>
+            </div>
+
+            {calendarData?.days?.length > 0 && (
+              <div className="rounded-lg border p-3 text-xs mono flex flex-wrap gap-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <span className="font-bold mr-2">IST DAILY ACTIVITY:</span>
+                {calendarData.days.slice(0, 10).map((d: any) => (
+                  <span key={d.date_ist} className="px-2 py-1 rounded border" style={{ borderColor: "var(--border)" }}>
+                    {d.date_ist}: {d.orders} ord ({d.filled} filled · ₹{d.fees_inr} fees)
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="rounded-lg border p-4 overflow-x-auto text-xs mono" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+              <table className="w-full">
+                <thead className="border-b" style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}>
+                  <tr>
+                    <th className="py-1.5 text-left">Placed (IST)</th>
+                    <th className="py-1.5 text-left">Contract / Security ID</th>
+                    <th className="py-1.5 text-left">Side · Type</th>
+                    <th className="py-1.5 text-left">Effect</th>
+                    <th className="py-1.5 text-right">Lots</th>
+                    <th className="py-1.5 text-right">Fill Price</th>
+                    <th className="py-1.5 text-right">Fees</th>
+                    <th className="py-1.5 text-center">Status</th>
+                    <th className="py-1.5 text-center">Origin</th>
+                    <th className="py-1.5 text-right">Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(ordersData?.orders || []).map((o: any) => (
+                    <tr key={o.client_order_id} className="border-b" style={{ borderColor: "var(--border)" }}>
+                      <td className="py-1.5">{o.created_at_ist ? o.created_at_ist.slice(0, 19).replace("T", " ") : "--"}</td>
+                      <td className="py-1.5">{o.trading_symbol || o.canonical_symbol} ({o.security_id})</td>
+                      <td className="py-1.5 font-bold">{o.side} · {o.option_type ? (o.option_type === "CE" ? "CALL (CE)" : "PUT (PE)") : "LEGACY"}</td>
+                      <td className="py-1.5">{o.position_effect || "--"}</td>
+                      <td className="py-1.5 text-right">{o.filled_lots}/{o.lots}</td>
+                      <td className="py-1.5 text-right">{o.average_fill_price != null ? `₹${o.average_fill_price}` : "--"}</td>
+                      <td className="py-1.5 text-right">₹{o.fees_inr ?? 0}</td>
+                      <td className="py-1.5 text-center"><StatusBadge status={o.status} /></td>
+                      <td className="py-1.5 text-center"><StatusBadge status={o.origin} /></td>
+                      <td className="py-1.5 text-right">
+                        <button
+                          onClick={async () => {
+                            try {
+                              setOrderDetail(await apiGet(`/api/orders/${o.client_order_id}`));
+                            } catch (e: any) {
+                              setError(e?.message || "Failed to load order detail");
+                            }
+                          }}
+                          className="px-2 py-0.5 rounded border"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          Inspect
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {(!ordersData?.orders || ordersData.orders.length === 0) && (
+                    <tr><td colSpan={10} className="py-4 text-center" style={{ color: "var(--text-secondary)" }}>Click "Refresh Orders" to load persisted orders.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {orderDetail && (
+              <div className="rounded-lg border p-4 space-y-2 text-xs mono" style={{ background: "var(--bg-panel)", borderColor: "var(--accent)" }}>
+                <div className="flex justify-between items-center">
+                  <span className="font-bold">ORDER DETAIL: {orderDetail.order.client_order_id}</span>
+                  <button onClick={() => setOrderDetail(null)} className="px-2 py-0.5 rounded border" style={{ borderColor: "var(--border)" }}>Close</button>
+                </div>
+                <div>Contract: {orderDetail.order.trading_symbol || orderDetail.order.canonical_symbol} · Security ID: {orderDetail.order.security_id} · Asset: {orderDetail.order.asset_class}</div>
+                <div>Side: {orderDetail.order.side} · Option Type: {orderDetail.order.option_type || "LEGACY"} · Strike: {orderDetail.order.strike_inr ?? "--"} · Effect: {orderDetail.order.position_effect || "--"}</div>
+                <div>Risk Verdict: {orderDetail.risk_decision?.verdict || "NONE"} · Reason: {orderDetail.risk_decision?.reason || "--"}</div>
+                <div>Fills: {orderDetail.fills?.length || 0} · Events: {orderDetail.events?.length || 0}</div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* PHASE 10: PORTFOLIO, P&L & WALLET SEPARATION */}
+        {view === "portfolio" && (
+          <div className="space-y-4">
+            <div className="rounded-lg border p-4 flex flex-wrap items-center justify-between gap-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+              <div>
+                <h2 className="text-sm font-bold">Portfolio, Live P&amp;L &amp; Wallet Separation</h2>
+                <p className="text-xs" style={{ color: "var(--text-secondary)" }}>Paper Wallet and Live Broker Funds are strictly separated. Zero fabricated balances.</p>
+              </div>
+              <button onClick={() => void loadPortfolio()} className="px-3 py-1.5 rounded text-xs font-bold text-white" style={{ background: "var(--accent)" }}>
+                Refresh Portfolio
+              </button>
+            </div>
+
+            {autoStatus && (
+              <div className="rounded-lg border p-3 text-xs mono flex flex-wrap justify-between gap-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <span className="font-bold">{autoStatus.status_banner}</span>
+                <div className="flex flex-wrap gap-2">
+                  <StatusBadge status={autoStatus.auto_analysis_enabled ? "AUTO_ANALYSIS_ON" : "AUTO_ANALYSIS_OFF"} />
+                  <StatusBadge status={autoStatus.paper_auto_execute_enabled ? "PAPER_AUTO_ON" : "PAPER_AUTO_OFF"} />
+                  <StatusBadge status={autoStatus.live_execution_enabled ? "LIVE_ON" : "LIVE_NOT_ENABLED"} />
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs mono">
+              <div className="rounded-lg border p-4 space-y-1.5" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div className="font-bold">PAPER WALLET (SIMULATED — INR)</div>
+                <div>Starting Balance: ₹{walletData?.paper_wallet?.starting_balance_inr?.toLocaleString("en-IN") ?? "--"}</div>
+                <div>Available Paper Cash: ₹{walletData?.paper_wallet?.available_cash_inr?.toLocaleString("en-IN") ?? "--"}</div>
+                <div>Simulated Margin Used: ₹{walletData?.paper_wallet?.margin_used_inr?.toLocaleString("en-IN") ?? "--"}</div>
+                <div style={{ color: "var(--text-secondary)" }}>Source: {walletData?.paper_wallet?.source || "paper_ledger"} · As of: {walletData?.paper_wallet?.as_of || "--"}</div>
+              </div>
+              <div className="rounded-lg border p-4 space-y-1.5" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div className="font-bold">LIVE BROKER FUNDS</div>
+                <div style={{ color: "#f59e0b" }}>{walletData?.live_broker_funds?.message || "Unavailable — broker funds API not connected"}</div>
+                <div>Status: <StatusBadge status="UNAVAILABLE" /></div>
+              </div>
+            </div>
+
+            {portfolioData && (
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs mono">
+                <div className="rounded-lg border p-3" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>NET P&amp;L (PAPER · INR)</div>
+                  <div className="text-lg font-bold">₹{portfolioData.net_pnl_inr}</div>
+                </div>
+                <div className="rounded-lg border p-3" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>REALIZED / FEES</div>
+                  <div className="text-lg font-bold">₹{portfolioData.realized_pnl_inr} / ₹{portfolioData.fees_inr}</div>
+                </div>
+                <div className="rounded-lg border p-3" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>ORDERS / FILLED</div>
+                  <div className="text-lg font-bold">{portfolioData.total_orders} / {portfolioData.filled_orders}</div>
+                </div>
+                <div className="rounded-lg border p-3" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                  <div style={{ color: "var(--text-secondary)" }}>OPEN / CLOSED POS</div>
+                  <div className="text-lg font-bold">{portfolioData.open_positions} / {portfolioData.closed_positions}</div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </main>
     </div>
   );

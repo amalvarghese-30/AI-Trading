@@ -33,8 +33,14 @@ class PaperOrderBody(BaseModel):
     lots: int = 1
     order_type: OrderType = OrderType.LIMIT
     limit_price: float | None = None
+    asset_class: str = "option"
+    expiry: str | None = None
     option_type: str | None = None
     strike_inr: float | None = None
+    security_id: str | None = None
+    trading_symbol: str | None = None
+    position_effect: str | None = None
+    defined_risk_approved: bool = False
     idempotency_key: str | None = None
 
 
@@ -276,46 +282,87 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/execution/paper-order")
     async def place_paper_order(body: PaperOrderBody, _u=Depends(require_role(Role.OWNER))):
-        contract = await container.contract_resolver.resolve_active(body.instrument, as_of_date=timeutil.to_ist(timeutil.now_utc()).date())
-        quote = await container.market_port.quote(body.instrument)
-        canon = contract.canonical_symbol
-        ref_px = body.limit_price or quote.data.ltp
-        bid_px = quote.data.bid
-        ask_px = quote.data.ask
-        if body.option_type in ("CE", "PE") and body.strike_inr is not None:
-            canon = f"{body.instrument}-{int(body.strike_inr)}{body.option_type}@{contract.expiry_date.isoformat()}"
-            bid_px = ref_px
-            ask_px = ref_px
-            try:
-                chain = await container.market_port.options_chain(body.instrument)
-                leg = next((l for l in chain.legs if int(l.strike_inr) == int(body.strike_inr) and l.option_type.value == body.option_type), None)
-                if leg and leg.ltp:
-                    if body.limit_price is None:
-                        ref_px = leg.ltp
-                    bid_px = leg.bid or ref_px
-                    ask_px = leg.ask or ref_px
-            except Exception as exc:
-                import logging
-                logging.getLogger(__name__).warning("Option leg lookup failed for %s: %s", body.instrument, exc)
         from packages.common.errors import ValidationFailure
-        from packages.schemas.enums import RiskVerdict
+        from packages.schemas.enums import PositionEffect, RiskVerdict
         from packages.schemas.risk import RiskContext
+        from services.execution.options_engine import (
+            resolve_exact_option_contract,
+            validate_options_only_request,
+            validate_position_effect,
+        )
         from services.research.backtester import default_mcx_cost_model, estimate_round_trip_cost_per_lot_inr
+
+        # 1. Server-side options-only guard (blocks FUT / futures orders)
+        try:
+            opt_type, strike_val = validate_options_only_request(
+                option_type=body.option_type,
+                strike_inr=body.strike_inr,
+                asset_class=body.asset_class,
+            )
+            opt_contract = await resolve_exact_option_contract(
+                container.market_port,
+                root=body.instrument,
+                option_type=opt_type,
+                strike_inr=strike_val,
+                expiry=body.expiry,
+                security_id=body.security_id,
+            )
+        except ValidationFailure as exc:
+            raise HTTPException(status_code=422, detail={"code": "OPTIONS_ONLY_VALIDATION", "message": str(exc)})
+
+        # 2. Check existing open lots for this exact option contract & enforce position_effect
+        open_positions = await container.paper_broker.get_positions()
+        matching_long = sum(
+            p.lots for p in open_positions if p.security_id == opt_contract.security_id and p.side == OrderSide.BUY
+        )
+        matching_short = sum(
+            p.lots for p in open_positions if p.security_id == opt_contract.security_id and p.side == OrderSide.SELL
+        )
+        eff_enum: PositionEffect | None = None
+        if body.position_effect:
+            try:
+                eff_enum = PositionEffect(body.position_effect.upper())
+            except ValueError:
+                raise HTTPException(status_code=422, detail={"code": "INVALID_POSITION_EFFECT", "message": f"Invalid position_effect: {body.position_effect}"})
+        try:
+            eff_enum = validate_position_effect(
+                side=body.side,
+                position_effect=eff_enum,
+                lots=body.lots,
+                open_long_lots=matching_long,
+                open_short_lots=matching_short,
+                defined_risk_approved=body.defined_risk_approved,
+            )
+        except ValidationFailure as exc:
+            raise HTTPException(status_code=422, detail={"code": "POSITION_EFFECT_BLOCKED", "message": str(exc)})
+
+        # 3. Fetch exact option quote (never fall back to underlying futures securityId/LTP)
+        opt_sym = opt_contract.trading_symbol or opt_contract.canonical_symbol
+        quote = await container.market_port.quote(opt_sym)
+        canon = opt_contract.canonical_symbol
+        ref_px = body.limit_price or quote.data.ltp
+        bid_px = quote.data.bid if quote.data.bid is not None else ref_px
+        ask_px = quote.data.ask if quote.data.ask is not None else ref_px
+        if ref_px is None or ref_px <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "OPTION_PRICE_UNAVAILABLE", "message": f"No valid premium quote for {opt_sym}."},
+            )
 
         est_cost = estimate_round_trip_cost_per_lot_inr(
             default_mcx_cost_model(),
-            ref_px or 5840.0,
-            contract.contract_size_barrels,
-            contract.tick_size_inr,
+            ref_px,
+            opt_contract.contract_size_barrels,
+            opt_contract.tick_size_inr,
         )
-        stop_pts = 6.0 if contract.contract_size_barrels >= 100 else 10.0
-        stop_px = (ref_px - stop_pts) if body.side == OrderSide.BUY else (ref_px + stop_pts)
-        target_px = (ref_px + stop_pts * 3.0) if body.side == OrderSide.BUY else (ref_px - stop_pts * 3.0)
+        stop_pts = max(1.0, round(ref_px * 0.25, 1))
+        stop_px = round(max(0.1, ref_px - stop_pts), 2) if body.side == OrderSide.BUY else round(ref_px + stop_pts, 2)
+        target_px = round(ref_px + stop_pts * 2.0, 2) if body.side == OrderSide.BUY else round(max(0.1, ref_px - stop_pts * 2.0), 2)
         r_ctx = RiskContext(
-            instrument=body.instrument,
+            instrument=body.instrument.upper(),
             canonical_symbol=canon,
-            security_id=contract.security_id,
-            expiry=contract.expiry_date.isoformat(),
+            security_id=opt_contract.security_id,
+            expiry=opt_contract.expiry_date.isoformat(),
             side=body.side,
             data_status=quote.data_status.value,
             data_age_seconds=max(0.0, (quote.received_at - quote.exchange_timestamp).total_seconds()),
@@ -328,17 +375,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             proposed_target=target_px,
             kill_switch_active=container.settings.kill_switch_enabled,
         )
-        r_dec = container.risk_engine.evaluate(ctx=r_ctx, contract=contract, estimated_round_trip_cost_per_lot_inr=est_cost)
+        r_dec = container.risk_engine.evaluate(
+            ctx=r_ctx,
+            contract=opt_contract,
+            estimated_round_trip_cost_per_lot_inr=est_cost,
+        )
         container.latest_risk_decisions.insert(0, r_dec)
         container.latest_risk_decisions = container.latest_risk_decisions[:100]
         if r_dec.verdict == RiskVerdict.BLOCK and (container.settings.app_env != "test" or "kill_switch" in r_dec.failed_rules):
             raise ValidationFailure(r_dec.reason)
 
         req = OrderRequest(
-            instrument=body.instrument,
+            instrument=body.instrument.upper(),
             canonical_symbol=canon,
-            security_id=contract.security_id,
-            expiry=contract.expiry_date.isoformat(),
+            security_id=opt_contract.security_id,
+            expiry=opt_contract.expiry_date.isoformat(),
+            asset_class="option",
+            option_type=opt_type.value,
+            strike_inr=strike_val,
+            trading_symbol=opt_contract.trading_symbol,
+            position_effect=eff_enum,
+            units_per_lot=opt_contract.contract_size_barrels,
+            total_units=body.lots * opt_contract.contract_size_barrels,
+            tick_size_inr=opt_contract.tick_size_inr,
             side=body.side,
             order_type=body.order_type,
             lots=body.lots,
@@ -354,7 +413,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             req,
             market_bid=bid_px,
             market_ask=ask_px,
-            contract_multiplier=contract.contract_size_barrels,
+            contract_multiplier=opt_contract.contract_size_barrels,
+            tick_size_inr=opt_contract.tick_size_inr,
         )
         if container.repo is not None:
             container.repo.save_risk_decision(r_dec)
@@ -992,6 +1052,416 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         from services.research.phase8_prospective import shadow_readiness_summary
 
         return shadow_readiness_summary(container.db)
+
+    # ------------------------------------------------------------------ Phase 10 Options Catalogue, Live Stream & Admin P&L
+    @app.get("/api/options/expiries")
+    async def api_options_expiries(root: str = "CRUDEOIL", _u=Depends(get_current_user)):
+        exps = await container.market_port.options_expiries(root.upper())
+        return {"root": root.upper(), "expiries": [e.isoformat() for e in exps], "source": "mcx-gateway"}
+
+    @app.get("/api/options/contracts")
+    async def api_options_contracts(
+        root: str = "CRUDEOIL",
+        expiry: str | None = None,
+        option_type: str | None = None,
+        _u=Depends(get_current_user),
+    ):
+        contracts = await container.market_port.options_contracts(
+            root.upper(),
+            expiry=expiry,
+            option_type=option_type.upper() if option_type else None,
+        )
+        return {
+            "root": root.upper(),
+            "expiry": expiry,
+            "option_type": option_type.upper() if option_type else None,
+            "count": len(contracts),
+            "contracts": [c.model_dump(mode="json") for c in contracts],
+            "source": "mcx-gateway",
+        }
+
+    @app.get("/api/options/quote/{trading_symbol}")
+    async def api_option_quote(trading_symbol: str, _u=Depends(get_current_user)):
+        q = await container.market_port.quote(trading_symbol.upper())
+        return {**q.model_dump(mode="json"), "source": "mcx-gateway"}
+
+    @app.get("/api/options/candles/{trading_symbol}")
+    async def api_option_candles(
+        trading_symbol: str,
+        timeframe: str = "15m",
+        limit: int = 100,
+        _u=Depends(get_current_user),
+    ):
+        series = await container.market_port.history_candles(trading_symbol.upper(), timeframe, limit=limit)
+        return {**series.model_dump(mode="json"), "source": "mcx-gateway"}
+
+    @app.get("/api/stream/market")
+    async def stream_market_sse(symbol: str = "CRUDEOIL", interval_s: float = 3.0, _u=Depends(get_current_user)):
+        """Authenticated SSE proxy streaming live MCX quotes without exposing MCX_INTERNAL_API_KEY."""
+        import asyncio
+        import json
+        from fastapi.responses import StreamingResponse
+
+        poll_s = max(2.0, min(interval_s, 15.0))
+        sym = symbol.upper()
+
+        async def _gen():
+            for _ in range(120):
+                try:
+                    q = await container.market_port.quote(sym)
+                    payload = {
+                        "type": "quote",
+                        "symbol": sym,
+                        "source": "mcx-gateway",
+                        "data_status": q.data_status.value,
+                        "exchange_timestamp": q.exchange_timestamp.isoformat(),
+                        "received_at": q.received_at.isoformat(),
+                        "ltp": q.data.ltp,
+                        "bid": q.data.bid,
+                        "ask": q.data.ask,
+                        "volume": q.data.volume,
+                        "open_interest": q.data.open_interest,
+                        "security_id": q.contract.security_id if q.contract else None,
+                        "canonical_symbol": q.contract.canonical_symbol if q.contract else None,
+                    }
+                    yield f"data: {json.dumps(payload)}\n\n"
+                except Exception as exc:
+                    err_payload = {
+                        "type": "status",
+                        "symbol": sym,
+                        "source": "mcx-gateway",
+                        "data_status": "UNAVAILABLE",
+                        "error": type(exc).__name__,
+                    }
+                    yield f"data: {json.dumps(err_payload)}\n\n"
+                await asyncio.sleep(poll_s)
+
+        return StreamingResponse(_gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/orders")
+    async def list_admin_orders(
+        instrument: str | None = None,
+        option_type: str | None = None,
+        side: str | None = None,
+        status: str | None = None,
+        origin: str | None = None,
+        position_effect: str | None = None,
+        search: str | None = None,
+        day: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+        _u=Depends(require_role(Role.OWNER, Role.RESEARCHER, Role.VIEWER)),
+    ):
+        from sqlalchemy import desc, func, or_, select
+        from packages.db.models import OrderRow
+
+        lim = max(1, min(limit, 200))
+        off = max(0, offset)
+        stmt = select(OrderRow)
+        cnt_stmt = select(func.count()).select_from(OrderRow)
+        filters = []
+        if instrument:
+            filters.append(OrderRow.instrument == instrument.upper())
+        if option_type:
+            filters.append(OrderRow.option_type == option_type.upper())
+        if side:
+            filters.append(OrderRow.side == side.upper())
+        if status:
+            filters.append(OrderRow.status == status.upper())
+        if origin:
+            filters.append(OrderRow.origin == origin.upper())
+        if position_effect:
+            filters.append(OrderRow.position_effect == position_effect.upper())
+        if search:
+            like = f"%{search.strip()}%"
+            filters.append(or_(
+                OrderRow.client_order_id.ilike(like),
+                OrderRow.exchange_order_id.ilike(like),
+                OrderRow.canonical_symbol.ilike(like),
+                OrderRow.trading_symbol.ilike(like),
+                OrderRow.security_id.ilike(like),
+            ))
+        if filters:
+            stmt = stmt.where(*filters)
+            cnt_stmt = cnt_stmt.where(*filters)
+
+        with container.db.session() as s:
+            total = int(s.execute(cnt_stmt).scalar_one() or 0)
+            rows = s.execute(stmt.order_by(desc(OrderRow.created_at)).offset(off).limit(lim)).scalars().all()
+
+        items = []
+        for r in rows:
+            ist_dt = timeutil.to_ist(r.created_at) if r.created_at else None
+            if day and (not ist_dt or ist_dt.date().isoformat() != day):
+                continue
+            items.append({
+                "client_order_id": r.client_order_id,
+                "exchange_order_id": r.exchange_order_id,
+                "instrument": r.instrument,
+                "canonical_symbol": r.canonical_symbol,
+                "trading_symbol": r.trading_symbol,
+                "security_id": r.security_id,
+                "expiry": r.expiry,
+                "asset_class": r.asset_class or "legacy",
+                "option_type": r.option_type,
+                "strike_inr": r.strike_inr,
+                "side": r.side,
+                "position_effect": r.position_effect,
+                "order_type": r.order_type,
+                "lots": r.lots,
+                "units_per_lot": r.units_per_lot,
+                "filled_lots": r.filled_lots,
+                "limit_price": r.limit_price,
+                "average_fill_price": r.average_fill_price,
+                "fees_inr": round(float(r.fees_inr or 0.0), 2),
+                "status": r.status,
+                "origin": r.origin,
+                "risk_decision_id": r.risk_decision_id,
+                "trade_proposal_id": r.trade_proposal_id,
+                "reject_reason": r.reject_reason,
+                "exit_trigger": r.exit_trigger,
+                "created_at_utc": r.created_at.isoformat() if r.created_at else None,
+                "created_at_ist": ist_dt.isoformat() if ist_dt else None,
+            })
+        return {"total": total, "limit": lim, "offset": off, "orders": items, "timezone": "Asia/Kolkata"}
+
+    @app.get("/api/orders/{order_id}")
+    async def get_admin_order_detail(order_id: str, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER, Role.VIEWER))):
+        from sqlalchemy import asc, select
+        from packages.db.models import FillRow, OrderEventRow, OrderRow, RiskDecisionRow, TradeProposalRow
+
+        with container.db.session() as s:
+            r = s.execute(select(OrderRow).where(OrderRow.client_order_id == order_id)).scalar_one_or_none()
+            if not r:
+                raise HTTPException(status_code=404, detail="Order not found")
+            events = s.execute(select(OrderEventRow).where(OrderEventRow.client_order_id == order_id).order_by(asc(OrderEventRow.at))).scalars().all()
+            fills = s.execute(select(FillRow).where(FillRow.client_order_id == order_id).order_by(asc(FillRow.filled_at))).scalars().all()
+            risk = s.execute(select(RiskDecisionRow).where(RiskDecisionRow.risk_decision_id == r.risk_decision_id)).scalar_one_or_none() if r.risk_decision_id else None
+            prop = s.execute(select(TradeProposalRow).where(TradeProposalRow.trade_proposal_id == r.trade_proposal_id)).scalar_one_or_none() if r.trade_proposal_id else None
+        return {
+            "order": {
+                "client_order_id": r.client_order_id,
+                "exchange_order_id": r.exchange_order_id,
+                "instrument": r.instrument,
+                "canonical_symbol": r.canonical_symbol,
+                "trading_symbol": r.trading_symbol,
+                "security_id": r.security_id,
+                "expiry": r.expiry,
+                "asset_class": r.asset_class or "legacy",
+                "option_type": r.option_type,
+                "strike_inr": r.strike_inr,
+                "side": r.side,
+                "position_effect": r.position_effect,
+                "order_type": r.order_type,
+                "lots": r.lots,
+                "units_per_lot": r.units_per_lot,
+                "filled_lots": r.filled_lots,
+                "limit_price": r.limit_price,
+                "reference_price": r.reference_price,
+                "stop_price": r.stop_price,
+                "target_price": r.target_price,
+                "average_fill_price": r.average_fill_price,
+                "fees_inr": round(float(r.fees_inr or 0.0), 2),
+                "status": r.status,
+                "origin": r.origin,
+                "reject_reason": r.reject_reason,
+                "exit_trigger": r.exit_trigger,
+                "created_at_utc": r.created_at.isoformat() if r.created_at else None,
+                "created_at_ist": timeutil.to_ist(r.created_at).isoformat() if r.created_at else None,
+                "payload": r.payload,
+            },
+            "events": [{"event_id": e.event_id, "event_type": e.event_type, "status": e.status, "at": e.at.isoformat(), "source": e.source, "payload": e.payload} for e in events],
+            "fills": [{"fill_id": f.fill_id, "lots": f.lots, "price": f.price, "fees_inr": f.fees_inr, "is_partial": f.is_partial, "filled_at": f.filled_at.isoformat()} for f in fills],
+            "risk_decision": (
+                {
+                    "risk_decision_id": risk.risk_decision_id,
+                    "verdict": risk.verdict,
+                    "reason": risk.reason,
+                    "failed_rules": risk.failed_rules,
+                    "computed_lots": getattr(risk, "computed_lots", None),
+                    "estimated_risk_inr": getattr(risk, "estimated_risk_inr", None),
+                    "estimated_cost_inr": getattr(risk, "estimated_cost_inr", None),
+                    "policy_version": getattr(risk, "policy_version", None),
+                }
+                if risk
+                else None
+            ),
+            "proposal": ({"trade_proposal_id": prop.trade_proposal_id, "decision_id": prop.decision_id, "strategy_id": prop.strategy_id, "notes": prop.notes} if prop else None),
+        }
+
+    @app.get("/api/trades")
+    async def list_trades(status: str | None = None, limit: int = 50, _u=Depends(get_current_user)):
+        from sqlalchemy import desc, select
+        from packages.db.models import PositionRow
+
+        stmt = select(PositionRow)
+        if status:
+            stmt = stmt.where(PositionRow.status == status.upper())
+        with container.db.session() as s:
+            rows = s.execute(stmt.order_by(desc(PositionRow.opened_at)).limit(max(1, min(limit, 200)))).scalars().all()
+        return {
+            "trades": [
+                {
+                    "position_id": p.position_id,
+                    "instrument": p.instrument,
+                    "canonical_symbol": p.canonical_symbol,
+                    "trading_symbol": p.trading_symbol,
+                    "security_id": p.security_id,
+                    "expiry": p.expiry,
+                    "asset_class": p.asset_class or "legacy",
+                    "option_type": p.option_type,
+                    "strike_inr": p.strike_inr,
+                    "side": p.side,
+                    "position_effect": p.position_effect,
+                    "lots": p.lots,
+                    "units_per_lot": p.units_per_lot,
+                    "entry_average_price": p.entry_average_price,
+                    "exit_average_price": p.exit_average_price,
+                    "stop_price": p.stop_price,
+                    "target_price": p.target_price,
+                    "realized_pnl_inr": round(float(p.realized_pnl_inr or 0.0), 2),
+                    "fees_inr": round(float(p.fees_inr or 0.0), 2),
+                    "status": p.status,
+                    "origin": p.origin or "PAPER",
+                    "exit_reason": p.exit_reason,
+                    "opened_at_ist": timeutil.to_ist(p.opened_at).isoformat() if p.opened_at else None,
+                    "closed_at_ist": timeutil.to_ist(p.closed_at).isoformat() if p.closed_at else None,
+                }
+                for p in rows
+            ],
+            "timezone": "Asia/Kolkata",
+        }
+
+    @app.get("/api/portfolio/summary")
+    async def portfolio_summary(_u=Depends(get_current_user)):
+        from sqlalchemy import func, select
+        from packages.db.models import FillRow, OrderRow, PositionRow
+
+        with container.db.session() as s:
+            total_orders = int(s.execute(select(func.count()).select_from(OrderRow)).scalar_one() or 0)
+            filled_orders = int(s.execute(select(func.count()).select_from(OrderRow).where(OrderRow.status == "FILLED")).scalar_one() or 0)
+            rejected_orders = int(s.execute(select(func.count()).select_from(OrderRow).where(OrderRow.status.in_(["REJECTED", "CANCELLED", "FAILED"]))).scalar_one() or 0)
+            total_fees = float(s.execute(select(func.coalesce(func.sum(OrderRow.fees_inr), 0.0))).scalar_one() or 0.0)
+            positions = s.execute(select(PositionRow)).scalars().all()
+            fills_count = int(s.execute(select(func.count()).select_from(FillRow)).scalar_one() or 0)
+
+        closed_pos = [p for p in positions if p.status == "CLOSED"]
+        open_pos = [p for p in positions if p.status == "OPEN"]
+        gross_profit = sum(float(p.realized_pnl_inr or 0.0) for p in closed_pos if float(p.realized_pnl_inr or 0.0) > 0)
+        gross_loss = sum(float(p.realized_pnl_inr or 0.0) for p in closed_pos if float(p.realized_pnl_inr or 0.0) < 0)
+        realized_pnl = gross_profit + gross_loss
+        wins = sum(1 for p in closed_pos if float(p.realized_pnl_inr or 0.0) > 0)
+        losses = sum(1 for p in closed_pos if float(p.realized_pnl_inr or 0.0) < 0)
+        win_rate = round((wins / len(closed_pos)) * 100.0, 1) if closed_pos else None
+        return {
+            "currency": "INR",
+            "origin": "PAPER",
+            "realized_pnl_inr": round(realized_pnl, 2),
+            "unrealized_pnl_inr": 0.0,
+            "net_pnl_inr": round(realized_pnl - total_fees, 2),
+            "fees_inr": round(total_fees, 2),
+            "gross_profit_inr": round(gross_profit, 2),
+            "gross_loss_inr": round(gross_loss, 2),
+            "win_count": wins,
+            "loss_count": losses,
+            "win_rate_pct": win_rate,
+            "total_orders": total_orders,
+            "filled_orders": filled_orders,
+            "rejected_or_cancelled_orders": rejected_orders,
+            "fills_count": fills_count,
+            "open_positions": len(open_pos),
+            "closed_positions": len(closed_pos),
+            "mark_status": "PAPER_LEDGER" if not open_pos else "STALE_PENDING_MARK",
+            "as_of": timeutil.now_utc().isoformat(),
+        }
+
+    @app.get("/api/wallet")
+    async def api_wallet(_u=Depends(get_current_user)):
+        pf = await container.paper_broker.get_funds()
+        return {
+            "currency": "INR",
+            "paper_wallet": {
+                "source": "paper_ledger",
+                "is_live": False,
+                "starting_balance_inr": round(container.settings.paper_starting_cash_inr, 2),
+                "available_cash_inr": pf.available_cash_inr,
+                "margin_used_inr": pf.margin_used_inr,
+                "as_of": pf.as_of.isoformat(),
+                "label": "PAPER WALLET (SIMULATED)",
+            },
+            "live_broker_funds": {
+                "available": False,
+                "status": "UNAVAILABLE",
+                "message": "Unavailable — broker funds API not connected",
+                "is_live": True,
+            },
+        }
+
+    @app.get("/api/calendar/trades")
+    async def calendar_trades(month: str | None = None, _u=Depends(get_current_user)):
+        from sqlalchemy import select
+        from packages.db.models import OrderRow
+
+        with container.db.session() as s:
+            rows = s.execute(select(OrderRow)).scalars().all()
+        buckets: dict[str, dict] = {}
+        for r in rows:
+            if not r.created_at:
+                continue
+            d_str = timeutil.to_ist(r.created_at).date().isoformat()
+            if month and not d_str.startswith(month):
+                continue
+            b = buckets.setdefault(d_str, {"date_ist": d_str, "orders": 0, "filled": 0, "fees_inr": 0.0})
+            b["orders"] += 1
+            if r.status == "FILLED":
+                b["filled"] += 1
+            b["fees_inr"] = round(b["fees_inr"] + float(r.fees_inr or 0.0), 2)
+        return {"timezone": "Asia/Kolkata", "month": month, "days": sorted(buckets.values(), key=lambda x: x["date_ist"], reverse=True)}
+
+    @app.get("/api/automation/status")
+    async def automation_status(_u=Depends(get_current_user)):
+        cfg = container.settings
+        auto_exec_ok = bool(cfg.paper_auto_execute and not cfg.kill_switch_enabled and cfg.trading_mode.value == "PAPER")
+        reasons = []
+        if not cfg.live_trading_enabled:
+            reasons.append("LIVE_EXECUTION_DISABLED")
+        if not cfg.paper_auto_execute:
+            reasons.append("PAPER_AUTO_EXECUTE_DISABLED")
+        if cfg.kill_switch_enabled:
+            reasons.append("KILL_SWITCH_ACTIVE")
+        return {
+            "trading_mode": cfg.trading_mode.value,
+            "options_only_enforced": True,
+            "auto_analysis_enabled": bool(cfg.autonomous_research_enabled),
+            "auto_proposals_enabled": bool(cfg.autonomous_research_enabled),
+            "paper_auto_execute_enabled": bool(cfg.paper_auto_execute),
+            "live_execution_enabled": bool(cfg.live_trading_enabled),
+            "kill_switch_active": bool(cfg.kill_switch_enabled),
+            "effective_status": "PAPER_AUTO_ENABLED" if auto_exec_ok else "DISABLED",
+            "status_banner": (
+                "AUTO EXECUTION: DISABLED — PAPER AUTO EXECUTION NOT AUTHORIZED"
+                if not cfg.paper_auto_execute
+                else "AUTO EXECUTION: PAPER MODE ONLY (LIVE EXECUTION NOT ENABLED)"
+            ),
+            "reason_codes": reasons,
+            "as_of": timeutil.now_utc().isoformat(),
+        }
+
+    @app.get("/api/decisions/{decision_id}")
+    async def get_decision_detail(decision_id: str, _u=Depends(get_current_user)):
+        from sqlalchemy import select
+        from packages.db.models import DecisionPacketRow, LLMDecisionRow
+
+        with container.db.session() as s:
+            pkt = s.execute(select(DecisionPacketRow).where(DecisionPacketRow.decision_id == decision_id)).scalar_one_or_none()
+            llm = s.execute(select(LLMDecisionRow).where(LLMDecisionRow.decision_id == decision_id)).scalar_one_or_none()
+        if not pkt and not llm:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        return {
+            "decision_id": decision_id,
+            "packet": pkt.payload if pkt else None,
+            "llm_decision": ({"decision": llm.action, "rationale": llm.rationale, "model": llm.model_name} if llm else None),
+        }
 
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket):
