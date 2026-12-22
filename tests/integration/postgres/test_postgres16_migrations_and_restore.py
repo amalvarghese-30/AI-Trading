@@ -412,6 +412,6 @@ def test_postgres16_alembic_targets_intended_db_not_stale_cache(monkeypatch):
         eng = create_engine(target_url)
         try:
             with eng.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "5d9e2c4a1f03"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "6e0f3a2b8c04"
         finally:
             eng.dispose()

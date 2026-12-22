@@ -204,7 +204,25 @@ class FixtureAdapter(MarketDataPort):
         return {k: [v.expiry_date] for k, v in active.items() if v.expiry_date}
 
     async def quote(self, symbol: str, *, rest: bool = True) -> MarketQuote:
-        raw = self._load(f"quote_{symbol.upper()}.json")
+        sym_u = symbol.upper()
+        if sym_u.endswith(("CE", "PE")):
+            root = "CRUDEOILM" if sym_u.startswith("CRUDEOILM") else "CRUDEOIL"
+            ot = OptionType.CE if sym_u.endswith("CE") else OptionType.PE
+            opt_list = await self.options_contracts(root, option_type=ot)
+            opt_c = opt_list[0]
+            now = timeutil.now_utc()
+            return MarketQuote(
+                symbol=sym_u,
+                contract=opt_c,
+                data=QuoteData(ltp=84.0, bid=83.0, ask=85.0, volume=1000, open_interest=5000),
+                exchange_timestamp=now,
+                timestamp_ist=timeutil.to_ist(now),
+                received_at=now,
+                data_status=DataStatus.LIVE,
+                provenance=self._prov(),
+                provider="fixture",
+            )
+        raw = self._load(f"quote_{sym_u}.json")
         contract = await self.instrument(symbol)
         d = raw["data"]
         depth_raw = raw.get("depth")
@@ -363,7 +381,31 @@ class FixtureAdapter(MarketDataPort):
         expiry: date | str | None = None,
         option_type: OptionType | str | None = None,
     ) -> list[Contract]:
-        return []
+        sym = root.upper()
+        exp = date.fromisoformat(str(expiry)[:10]) if expiry else date(2027, 1, 15)
+        barrels = 100 if sym == "CRUDEOIL" else 10
+        out: list[Contract] = []
+        for idx, ot in enumerate((OptionType.CE, OptionType.PE)):
+            if option_type and ot.value != str(option_type).upper():
+                continue
+            out.append(
+                Contract(
+                    security_id=f"{'588' if sym == 'CRUDEOIL' else '589'}{680 + idx}",
+                    underlying_symbol=sym,
+                    trading_symbol=f"{sym}15JAN275850{ot.value}",
+                    canonical_symbol=f"{sym}@{exp.isoformat()}:5850{ot.value}",
+                    instrument_type="OPTFUT",
+                    option_type=ot,
+                    strike_inr=5850.0,
+                    expiry_date=exp,
+                    expiry_month=exp.strftime("%Y-%m"),
+                    contract_size_barrels=barrels,
+                    tick_size_paise=10,
+                    tick_size_inr=0.1,
+                    provenance=self._prov(),
+                )
+            )
+        return out
 
     async def options_chain(
         self,
