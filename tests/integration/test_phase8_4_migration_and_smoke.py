@@ -65,7 +65,7 @@ def test_migration_fresh_upgrade_and_smoke(tmp_path, monkeypatch):
         eng = create_engine(url)
         insp = inspect(eng)
         rev = eng.connect().execute(text("SELECT version_num FROM alembic_version")).scalar()
-        assert rev == "5d9e2c4a1f03"
+        assert rev == "6e0f3a2b8c04"
         assert "hypothesis_registry" in insp.get_table_names()
         shd_cols = {c["name"] for c in insp.get_columns("shadow_decisions")}
         assert {"decision_key", "security_id", "overlap_group_id"}.issubset(shd_cols)

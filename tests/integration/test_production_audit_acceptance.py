@@ -330,7 +330,21 @@ def test_16_17_18_19_20_sizing_llm_timeout_kill_switch_and_traceability():
     app = create_app(_test_settings())
     with TestClient(app) as client:
         client.post("/api/auth/login", json={"role": "owner", "password": "owner-test-pw"})
-        ok_order = client.post("/api/execution/paper-order", json={"instrument": "CRUDEOIL", "side": "BUY", "lots": 1}).json()
+        ok_order = client.post(
+            "/api/execution/paper-order",
+            json={
+                "instrument": "CRUDEOIL",
+                "asset_class": "option",
+                "option_type": "CE",
+                "strike_inr": 5850,
+                "expiry": "2027-01-15",
+                "side": "BUY",
+                "position_effect": "OPEN_LONG",
+                "lots": 1,
+                "order_type": "LIMIT",
+                "limit_price": 84.0,
+            },
+        ).json()
         assert ok_order["origin"] == OrderOrigin.PAPER.value
         assert ok_order["status"] == "FILLED"
         assert ok_order["client_order_id"] is not None
@@ -338,7 +352,21 @@ def test_16_17_18_19_20_sizing_llm_timeout_kill_switch_and_traceability():
         assert len(r_state["decisions"]) >= 1
 
         client.post("/api/risk/kill-switch?enabled=true")
-        blocked = client.post("/api/execution/paper-order", json={"instrument": "CRUDEOIL", "side": "BUY", "lots": 1})
+        blocked = client.post(
+            "/api/execution/paper-order",
+            json={
+                "instrument": "CRUDEOIL",
+                "asset_class": "option",
+                "option_type": "CE",
+                "strike_inr": 5850,
+                "expiry": "2027-01-15",
+                "side": "BUY",
+                "position_effect": "OPEN_LONG",
+                "lots": 1,
+                "order_type": "LIMIT",
+                "limit_price": 84.0,
+            },
+        )
         assert blocked.status_code == 422
 
 
@@ -356,7 +384,21 @@ def test_21_lineage_cost_equivalence_and_db_restart_persistence(tmp_path):
         assert lat["packet"]["news_snapshot_id"] == r["scan"]["news_snapshot_id"]
         assert "stage_statuses" in r["scan"]
 
-        ord_res = c1.post("/api/execution/paper-order", json={"instrument": "CRUDEOIL", "side": "BUY", "lots": 1}).json()
+        ord_res = c1.post(
+            "/api/execution/paper-order",
+            json={
+                "instrument": "CRUDEOIL",
+                "asset_class": "option",
+                "option_type": "CE",
+                "strike_inr": 5850,
+                "expiry": "2027-01-15",
+                "side": "BUY",
+                "position_effect": "OPEN_LONG",
+                "lots": 1,
+                "order_type": "LIMIT",
+                "limit_price": 84.0,
+            },
+        ).json()
         oid = ord_res["client_order_id"]
 
     # Simulate backend restart pointing to the same database

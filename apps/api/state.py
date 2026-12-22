@@ -485,6 +485,13 @@ class AppContainer:
                             auto_order = auto_rec.model_dump(mode="json")
                             if self.repo is not None:
                                 self.repo.save_order(auto_rec)
+                            if self.settings.whatsapp_notifications_enabled:
+                                try:
+                                    from services.notifications.whatsapp import WhatsAppNotifier
+
+                                    await WhatsAppNotifier(self.settings).notify_order(auto_order, is_auto=True)
+                                except Exception:
+                                    pass
                         else:
                             log.warning("Auto-order skipped: no valid option quote for %s", opt_sym)
                     else:

@@ -3,7 +3,7 @@ import { apiGet, apiPost } from "./api";
 import { CandleChart, type LiveTick } from "./components/CandleChart";
 import { StatusBadge } from "./components/StatusBadge";
 
-type ViewId = "terminal" | "options" | "orders" | "portfolio" | "agents" | "risk" | "quant" | "research_lab";
+type ViewId = "terminal" | "options" | "orders" | "portfolio" | "agents" | "risk" | "quant" | "research_lab" | "whatsapp";
 
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
@@ -64,6 +64,26 @@ export function App() {
   const [walletData, setWalletData] = useState<any>(null);
   const [calendarData, setCalendarData] = useState<any>(null);
   const [autoStatus, setAutoStatus] = useState<any>(null);
+  // WhatsApp (Baileys) Setup State
+  const [waStatus, setWaStatus] = useState<any>(null);
+  const [waGroups, setWaGroups] = useState<any[]>([]);
+  const [waGroupJid, setWaGroupJid] = useState<string>("");
+  const [waReportDate, setWaReportDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [waBusy, setWaBusy] = useState(false);
+
+  async function loadWhatsApp() {
+    try {
+      const st: any = await apiGet("/api/whatsapp/status");
+      setWaStatus(st);
+      if (st?.config?.target_group_jid) setWaGroupJid(st.config.target_group_jid);
+      if (st?.connected) {
+        const gr: any = await apiGet("/api/whatsapp/groups").catch(() => ({ groups: [] }));
+        setWaGroups(gr?.groups || []);
+      }
+    } catch (e: any) {
+      setError(e?.message || "Failed to load WhatsApp status");
+    }
+  }
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -365,6 +385,7 @@ export function App() {
             { id: "risk", label: "Risk & Automation" },
             { id: "quant", label: "Quant Lab" },
             { id: "research_lab", label: "Research Lab" },
+            { id: "whatsapp", label: "WhatsApp" },
           ].map((t) => (
             <button
               key={t.id}
@@ -372,6 +393,7 @@ export function App() {
                 setView(t.id as ViewId);
                 if (t.id === "orders") void loadAdminOrders();
                 if (t.id === "portfolio") void loadPortfolio();
+                if (t.id === "whatsapp") void loadWhatsApp();
               }}
               className="px-2.5 py-1 rounded text-xs font-semibold whitespace-nowrap"
               style={view === t.id ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}
@@ -401,6 +423,7 @@ export function App() {
           { id: "risk", label: "Risk" },
           { id: "quant", label: "Quant" },
           { id: "research_lab", label: "Research Lab" },
+          { id: "whatsapp", label: "WhatsApp" },
         ].map((t) => (
           <button
             key={t.id}
@@ -408,6 +431,7 @@ export function App() {
               setView(t.id as ViewId);
               if (t.id === "orders") void loadAdminOrders();
               if (t.id === "portfolio") void loadPortfolio();
+              if (t.id === "whatsapp") void loadWhatsApp();
             }}
             className="px-2.5 py-1 rounded text-xs font-semibold whitespace-nowrap"
             style={view === t.id ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}
@@ -1515,6 +1539,242 @@ export function App() {
                 </div>
               </div>
             )}
+          </div>
+        )}
+        {/* WHATSAPP (BAILEYS) LOGIN, GROUP SETUP & BRANDED PDF REPORTS */}
+        {view === "whatsapp" && (
+          <div className="space-y-4">
+            <div className="rounded-lg border p-4 flex flex-wrap items-center justify-between gap-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+              <div>
+                <h2 className="text-sm font-bold">WhatsApp Group Notifications &amp; Daily EOD PDF (Baileys)</h2>
+                <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  Scan the QR code with WhatsApp → Linked Devices, pick your trading group, and receive live order alerts, market open/close updates, custom commands, and branded StillWorks EOD PDF reports.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2 items-center">
+                <StatusBadge status={waStatus?.status || "DISCONNECTED"} />
+                <button onClick={() => void loadWhatsApp()} className="px-3 py-1.5 rounded text-xs font-bold border" style={{ borderColor: "var(--border)" }}>
+                  Refresh Status
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs mono">
+              {/* Login / QR Card */}
+              <div className="rounded-lg border p-4 space-y-3" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div className="font-bold">1. WHATSAPP LINKED DEVICE LOGIN</div>
+                {waStatus?.connected ? (
+                  <div className="space-y-1.5">
+                    <div className="text-emerald-400 font-bold">Connected to WhatsApp</div>
+                    <div>Account: {waStatus.me_name || waStatus.me_jid || "--"}</div>
+                    <div style={{ color: "var(--text-secondary)" }}>Last sent: {waStatus.last_sent_at || "never"}</div>
+                    <button
+                      disabled={waBusy}
+                      onClick={async () => {
+                        setWaBusy(true);
+                        try {
+                          await apiPost("/api/whatsapp/logout");
+                          await loadWhatsApp();
+                          setNotice("Logged out from WhatsApp.");
+                        } catch (e: any) { setError(e?.message || "Logout failed"); }
+                        finally { setWaBusy(false); }
+                      }}
+                      className="px-3 py-1.5 rounded text-xs font-bold border border-rose-500/50 text-rose-300"
+                    >
+                      Disconnect / Logout
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {waStatus?.qr_data_url ? (
+                      <div className="space-y-2">
+                        <div style={{ color: "var(--text-secondary)" }}>Open WhatsApp → Linked Devices → Link a Device → Scan this QR:</div>
+                        <img src={waStatus.qr_data_url} alt="WhatsApp QR Login" className="w-64 h-64 bg-white p-2 rounded border" />
+                        <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>QR updated: {waStatus.qr_updated_at || "--"}</div>
+                      </div>
+                    ) : (
+                      <div style={{ color: "var(--text-secondary)" }}>
+                        Status: <b>{waStatus?.status || "DISCONNECTED"}</b> {waStatus?.last_error ? `(${waStatus.last_error})` : ""}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        disabled={waBusy}
+                        onClick={async () => {
+                          setWaBusy(true);
+                          try {
+                            await apiPost("/api/whatsapp/connect", { reset_auth: false });
+                            await loadWhatsApp();
+                            setTimeout(() => void loadWhatsApp(), 2500);
+                          } catch (e: any) { setError(e?.message || "Connect failed"); }
+                          finally { setWaBusy(false); }
+                        }}
+                        className="px-3 py-1.5 rounded text-xs font-bold text-white"
+                        style={{ background: "var(--up)" }}
+                      >
+                        {waBusy ? "Connecting..." : "Generate QR / Connect"}
+                      </button>
+                      <button
+                        disabled={waBusy}
+                        onClick={async () => {
+                          setWaBusy(true);
+                          try {
+                            await apiPost("/api/whatsapp/connect", { reset_auth: true });
+                            await loadWhatsApp();
+                            setTimeout(() => void loadWhatsApp(), 2500);
+                          } catch (e: any) { setError(e?.message || "Reset login failed"); }
+                          finally { setWaBusy(false); }
+                        }}
+                        className="px-3 py-1.5 rounded text-xs font-bold border"
+                        style={{ borderColor: "var(--border)" }}
+                      >
+                        Fresh QR (Reset Session)
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Group Picker & Alerts Card */}
+              <div className="rounded-lg border p-4 space-y-3" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+                <div className="font-bold">2. TARGET GROUP &amp; TEST ACTIONS</div>
+                <div className="space-y-1">
+                  <label style={{ color: "var(--text-secondary)" }}>Select WhatsApp Group</label>
+                  <select
+                    value={waGroupJid}
+                    onChange={(e) => setWaGroupJid(e.target.value)}
+                    className="w-full rounded px-2.5 py-1.5 text-xs mono border"
+                    style={{ background: "var(--bg-app)", borderColor: "var(--border)" }}
+                  >
+                    <option value="">-- Select a group --</option>
+                    {waGroups.map((g: any) => (
+                      <option key={g.jid} value={g.jid}>
+                        {g.name} ({g.participants_count} members)
+                      </option>
+                    ))}
+                  </select>
+                  {waStatus?.config?.target_group_jid && (
+                    <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                      Active group: {waStatus.config.target_group_name || waStatus.config.target_group_jid}
+                    </div>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    disabled={waBusy || !waGroupJid}
+                    onClick={async () => {
+                      setWaBusy(true);
+                      try {
+                        const grp = waGroups.find((g: any) => g.jid === waGroupJid);
+                        await apiPost("/api/whatsapp/config", {
+                          target_group_jid: waGroupJid,
+                          target_group_name: grp?.name || "",
+                        });
+                        await loadWhatsApp();
+                        setNotice(`Saved target WhatsApp group: ${grp?.name || waGroupJid}`);
+                      } catch (e: any) { setError(e?.message || "Save failed"); }
+                      finally { setWaBusy(false); }
+                    }}
+                    className="px-3 py-1.5 rounded text-xs font-bold text-white"
+                    style={{ background: "var(--accent)" }}
+                  >
+                    Save Target Group
+                  </button>
+                  <button
+                    disabled={waBusy || !waStatus?.connected}
+                    onClick={async () => {
+                      setWaBusy(true);
+                      try {
+                        const res: any = await apiPost("/api/whatsapp/test");
+                        if (res?.ok) setNotice("Test WhatsApp message sent!");
+                        else setError(res?.error || "Failed to send test message");
+                      } catch (e: any) { setError(e?.message || "Test send failed"); }
+                      finally { setWaBusy(false); }
+                    }}
+                    className="px-3 py-1.5 rounded text-xs font-bold border"
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    Send Test Message
+                  </button>
+                </div>
+
+                <div className="pt-2 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
+                  <div className="font-bold">3. MARKET ALERTS &amp; BRANDED EOD PDF</div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      disabled={waBusy || !waStatus?.connected}
+                      onClick={async () => {
+                        setWaBusy(true);
+                        try {
+                          const r: any = await apiPost("/api/whatsapp/market-alert?event=OPEN");
+                          if (r?.ok) setNotice("Market OPEN alert sent to WhatsApp group!");
+                          else setError(r?.error || "Failed");
+                        } finally { setWaBusy(false); }
+                      }}
+                      className="px-2.5 py-1 rounded border text-[11px]"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      Send Market OPEN Alert
+                    </button>
+                    <button
+                      disabled={waBusy || !waStatus?.connected}
+                      onClick={async () => {
+                        setWaBusy(true);
+                        try {
+                          const r: any = await apiPost("/api/whatsapp/market-alert?event=CLOSE");
+                          if (r?.ok) setNotice("Market CLOSE alert sent to WhatsApp group!");
+                          else setError(r?.error || "Failed");
+                        } finally { setWaBusy(false); }
+                      }}
+                      className="px-2.5 py-1 rounded border text-[11px]"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      Send Market CLOSE Alert
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="date"
+                      value={waReportDate}
+                      onChange={(e) => setWaReportDate(e.target.value)}
+                      className="px-2 py-1 rounded border text-xs mono"
+                      style={{ background: "var(--bg-app)", borderColor: "var(--border)" }}
+                    />
+                    <button
+                      disabled={waBusy || !waStatus?.connected}
+                      onClick={async () => {
+                        setWaBusy(true);
+                        try {
+                          const r: any = await apiPost(`/api/whatsapp/send-report?report_date=${waReportDate}`);
+                          if (r?.ok) setNotice(`Sent ${r.filename} (${r.orders_count} orders) to WhatsApp group!`);
+                          else setError(r?.error || "Failed to send PDF report");
+                        } finally { setWaBusy(false); }
+                      }}
+                      className="px-3 py-1 rounded text-xs font-bold text-white"
+                      style={{ background: "var(--up)" }}
+                    >
+                      Send EOD PDF to Group
+                    </button>
+                    <a
+                      href={`/api/whatsapp/report-preview?report_date=${waReportDate}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-2.5 py-1 rounded border text-[11px]"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      Preview PDF
+                    </a>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-lg border p-4 text-xs mono space-y-1.5" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+              <div className="font-bold">GROUP COMMANDS (TYPE IN YOUR WHATSAPP GROUP)</div>
+              <div style={{ color: "var(--text-secondary)" }}>
+                <code>!last</code> (last trade/order) · <code>!pnl [YYYY-MM-DD]</code> (daily P&amp;L) · <code>!positions</code> (open positions) · <code>!price</code> (live CRUDEOIL/CRUDEOILM) · <code>!status</code> (mode &amp; safety) · <code>!report [YYYY-MM-DD]</code> (branded StillWorks EOD PDF) · <code>!help</code> (menu)
+              </div>
+            </div>
           </div>
         )}
       </main>

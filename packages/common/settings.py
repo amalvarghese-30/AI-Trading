@@ -99,6 +99,11 @@ class Settings(BaseSettings):
     eod_synthesis_hour_ist: int = Field(default=23, ge=0, le=23)
     eod_synthesis_minute_ist: int = Field(default=56, ge=0, le=59)
 
+    # ------------------------------------------------------------- whatsapp
+    whatsapp_service_url: str = "http://whatsapp:3001"
+    whatsapp_internal_token: SecretStr | None = None
+    whatsapp_notifications_enabled: bool = True
+
     # ------------------------------------------------------------ news/LLM
     news_collection_enabled: bool = True
     news_poll_interval_seconds: int = Field(default=300, ge=30, le=86_400)

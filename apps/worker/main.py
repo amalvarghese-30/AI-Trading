@@ -115,6 +115,9 @@ async def run_worker(
     last_completed_id: str | None = None
     last_err: str | None = None
     last_eod_date: date | None = None
+    last_wa_open_date: date | None = None
+    last_wa_close_date: date | None = None
+    last_wa_pdf_date: date | None = None
 
     async def _run_job(job: dict) -> None:
         nonlocal last_completed_id, last_err
@@ -500,6 +503,61 @@ async def run_worker(
                         sup.mark_attempt("eod_synthesis", success=True, details={"last_report_id": rep["report_id"]})
                 except Exception as exc:
                     sup.mark_attempt("eod_synthesis", success=False, error=f"{type(exc).__name__}: {exc}")
+
+        # Scheduled WhatsApp Market Open (09:00 IST), Close (23:55 IST), and Branded EOD PDF (23:56 IST)
+        if cfg.whatsapp_notifications_enabled:
+            ist_now = timeutil.to_ist(timeutil.now_utc())
+            if ist_now.weekday() < 5:
+                hm = (ist_now.hour, ist_now.minute)
+                if last_wa_open_date != ist_now.date() and (9, 0) <= hm <= (9, 15):
+                    try:
+                        from services.notifications.whatsapp import WhatsAppNotifier, format_market_event
+
+                        wa = WhatsAppNotifier(cfg)
+                        st = await wa.status()
+                        if st.get("connected") and (st.get("config") or {}).get("notify_market_open", True) and (st.get("config") or {}).get("target_group_jid"):
+                            qs = []
+                            for sym in cfg.watchlist:
+                                try:
+                                    q = await container.market_port.quote(sym)
+                                    qs.append({"symbol": sym, "canonical_symbol": q.contract.canonical_symbol if q.contract else sym, "ltp": q.data.ltp, "previous_close": q.data.previous_close, "open": q.data.open, "high": q.data.high, "low": q.data.low, "volume": q.data.volume, "open_interest": q.data.open_interest})
+                                except Exception:
+                                    pass
+                            await wa.send_text(format_market_event("OPEN", qs, ist_now=ist_now))
+                            last_wa_open_date = ist_now.date()
+                    except Exception as exc:
+                        log.debug("WA market open alert skipped: %s", exc)
+
+                if last_wa_close_date != ist_now.date() and (23, 55) <= hm <= (23, 59):
+                    try:
+                        from services.notifications.whatsapp import WhatsAppNotifier, format_market_event
+
+                        wa = WhatsAppNotifier(cfg)
+                        st = await wa.status()
+                        if st.get("connected") and (st.get("config") or {}).get("notify_market_close", True) and (st.get("config") or {}).get("target_group_jid"):
+                            qs = []
+                            for sym in cfg.watchlist:
+                                try:
+                                    q = await container.market_port.quote(sym)
+                                    qs.append({"symbol": sym, "canonical_symbol": q.contract.canonical_symbol if q.contract else sym, "ltp": q.data.ltp, "previous_close": q.data.previous_close, "open": q.data.open, "high": q.data.high, "low": q.data.low, "volume": q.data.volume, "open_interest": q.data.open_interest})
+                                except Exception:
+                                    pass
+                            await wa.send_text(format_market_event("CLOSE", qs, ist_now=ist_now))
+                            last_wa_close_date = ist_now.date()
+                    except Exception as exc:
+                        log.debug("WA market close alert skipped: %s", exc)
+
+                if last_wa_pdf_date != ist_now.date() and hm >= (23, 56):
+                    try:
+                        from services.notifications.whatsapp import WhatsAppNotifier
+
+                        wa = WhatsAppNotifier(cfg)
+                        st = await wa.status()
+                        if st.get("connected") and (st.get("config") or {}).get("notify_daily_pdf", True) and (st.get("config") or {}).get("target_group_jid"):
+                            await wa.send_eod_report(container.db, ist_now.date())
+                            last_wa_pdf_date = ist_now.date()
+                    except Exception as exc:
+                        log.debug("WA daily PDF alert skipped: %s", exc)
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=poll_seconds)

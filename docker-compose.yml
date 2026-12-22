@@ -68,6 +68,24 @@ services:
     depends_on:
       - api
 
+  whatsapp:
+    build:
+      context: .
+      dockerfile: apps/whatsapp/Dockerfile
+    env_file:
+      - .env
+    environment:
+      PORT: "3001"
+      AUTH_DIR: /data/auth
+      API_BASE_URL: http://api:8000
+    volumes:
+      - whatsapp_auth:/data/auth
+    restart: unless-stopped
+    mem_limit: 512m
+    depends_on:
+      - api
+
 volumes:
   pg_data:
   redis_data:
+  whatsapp_auth:

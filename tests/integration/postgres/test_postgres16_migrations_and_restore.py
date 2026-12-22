@@ -149,13 +149,13 @@ def test_postgres16_scenario_a_fresh_upgrade_and_smoke(monkeypatch):
         _run_alembic(target_url, "upgrade", "head", monkeypatch)
 
         script = ScriptDirectory.from_config(Config("alembic.ini"))
-        assert script.get_heads() == ["5d9e2c4a1f03"]
+        assert script.get_heads() == ["6e0f3a2b8c04"]
 
         engine = create_engine(target_url)
         try:
             with engine.connect() as conn:
                 ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            assert ver == "5d9e2c4a1f03"
+            assert ver == "6e0f3a2b8c04"
 
             insp = inspect(engine)
             assert "hypothesis_registry" in insp.get_table_names()

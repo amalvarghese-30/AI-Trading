@@ -419,6 +419,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if container.repo is not None:
             container.repo.save_risk_decision(r_dec)
             container.repo.save_order(rec)
+        if container.settings.whatsapp_notifications_enabled:
+            try:
+                from services.notifications.whatsapp import WhatsAppNotifier
+
+                await WhatsAppNotifier(container.settings).notify_order(rec.model_dump(mode="json"), is_auto=False)
+            except Exception:
+                pass
         return rec.model_dump(mode="json")
 
     # ------------------------------------------------------------------ results, models, ops, settings
@@ -1462,6 +1469,179 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "packet": pkt.payload if pkt else None,
             "llm_decision": ({"decision": llm.action, "rationale": llm.rationale, "model": llm.model_name} if llm else None),
         }
+
+    # ------------------------------------------------------------------ WhatsApp (Baileys) Notifications & Branded PDF Reports
+    @app.get("/api/whatsapp/status")
+    async def whatsapp_status(_u=Depends(require_role(Role.OWNER))):
+        from services.notifications.whatsapp import WhatsAppNotifier
+
+        return await WhatsAppNotifier(container.settings).status()
+
+    @app.post("/api/whatsapp/connect")
+    async def whatsapp_connect(request: Request, _u=Depends(require_role(Role.OWNER))):
+        from services.notifications.whatsapp import WhatsAppNotifier
+
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            return await WhatsAppNotifier(container.settings).connect(reset_auth=bool(body.get("reset_auth")))
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"WhatsApp service error: {exc}")
+
+    @app.post("/api/whatsapp/logout")
+    async def whatsapp_logout(_u=Depends(require_role(Role.OWNER))):
+        from services.notifications.whatsapp import WhatsAppNotifier
+
+        try:
+            return await WhatsAppNotifier(container.settings).logout()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"WhatsApp service error: {exc}")
+
+    @app.get("/api/whatsapp/groups")
+    async def whatsapp_groups(_u=Depends(require_role(Role.OWNER))):
+        from services.notifications.whatsapp import WhatsAppNotifier
+
+        try:
+            return await WhatsAppNotifier(container.settings).groups()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"WhatsApp service error: {exc}")
+
+    @app.post("/api/whatsapp/config")
+    async def whatsapp_update_config(request: Request, _u=Depends(require_role(Role.OWNER))):
+        from services.notifications.whatsapp import WhatsAppNotifier
+
+        body = await request.json()
+        try:
+            return await WhatsAppNotifier(container.settings).update_config(body)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"WhatsApp service error: {exc}")
+
+    @app.post("/api/whatsapp/test")
+    async def whatsapp_send_test(_u=Depends(require_role(Role.OWNER))):
+        from services.notifications.whatsapp import WhatsAppNotifier
+
+        now_ist = timeutil.to_ist(timeutil.now_utc()).strftime("%d-%b-%Y %H:%M:%S IST")
+        msg = (
+            "✅ *StillWorks WhatsApp Test Alert*\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "🚀 Notifications are connected and working smoothly!\n"
+            f"🕒 *Time:* {now_ist}\n"
+            f"🏷️ *Mode:* {container.settings.trading_mode.value} (Live Execution: OFF)\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "💡 Try commands: `!last` · `!pnl` · `!positions` · `!price` · `!status` · `!report` · `!help`"
+        )
+        return await WhatsAppNotifier(container.settings).send_text(msg)
+
+    @app.post("/api/whatsapp/market-alert")
+    async def whatsapp_market_alert(event: str = "OPEN", _u=Depends(require_role(Role.OWNER))):
+        from services.notifications.whatsapp import WhatsAppNotifier, build_market_summary_from_db, format_market_event
+
+        quotes = []
+        for sym in container.settings.watchlist:
+            try:
+                q = await container.market_port.quote(sym)
+                quotes.append(
+                    {
+                        "symbol": sym,
+                        "canonical_symbol": q.contract.canonical_symbol if q.contract else sym,
+                        "ltp": q.data.ltp,
+                        "previous_close": q.data.previous_close,
+                        "open": q.data.open,
+                        "high": q.data.high,
+                        "low": q.data.low,
+                        "volume": q.data.volume,
+                        "open_interest": q.data.open_interest,
+                    }
+                )
+            except Exception:
+                pass
+        if not quotes:
+            quotes = build_market_summary_from_db(container.db, timeutil.to_ist(timeutil.now_utc()).date())
+        return await WhatsAppNotifier(container.settings).send_text(format_market_event(event.upper(), quotes))
+
+    @app.post("/api/whatsapp/send-report")
+    async def whatsapp_send_report(report_date: str | None = None, _u=Depends(require_role(Role.OWNER))):
+        from datetime import date as _date
+        from services.notifications.whatsapp import WhatsAppNotifier
+
+        target = timeutil.to_ist(timeutil.now_utc()).date()
+        if report_date:
+            try:
+                target = _date.fromisoformat(report_date[:10])
+            except ValueError:
+                raise HTTPException(status_code=422, detail="report_date must be YYYY-MM-DD")
+        return await WhatsAppNotifier(container.settings).send_eod_report(container.db, target)
+
+    @app.get("/api/whatsapp/report-preview")
+    async def whatsapp_report_preview(report_date: str | None = None, _u=Depends(require_role(Role.OWNER))):
+        from datetime import date as _date
+        from fastapi.responses import Response
+        from services.notifications.pdf_report import generate_eod_pdf_bytes
+        from services.notifications.whatsapp import build_market_summary_from_db, load_day_records
+
+        target = timeutil.to_ist(timeutil.now_utc()).date()
+        if report_date:
+            try:
+                target = _date.fromisoformat(report_date[:10])
+            except ValueError:
+                raise HTTPException(status_code=422, detail="report_date must be YYYY-MM-DD")
+        orders, positions = load_day_records(container.db, target)
+        ms = build_market_summary_from_db(container.db, target)
+        pdf_bytes = generate_eod_pdf_bytes(
+            report_date_ist=target,
+            orders=orders,
+            positions=positions,
+            market_summary=ms,
+            trading_mode=container.settings.trading_mode.value,
+            live_trading_enabled=container.settings.live_trading_enabled,
+        )
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="StillWorks_EOD_Report_{target.isoformat()}.pdf"'},
+        )
+
+    @app.post("/api/whatsapp/command")
+    async def whatsapp_incoming_command(request: Request):
+        """Internal webhook invoked by the Baileys WhatsApp container on group commands."""
+        from services.notifications.whatsapp import handle_group_command
+
+        expected = (
+            container.settings.whatsapp_internal_token.get_secret_value()
+            if container.settings.whatsapp_internal_token
+            else ""
+        )
+        if expected and request.headers.get("x-wa-token", "") != expected:
+            raise HTTPException(status_code=401, detail="Invalid WhatsApp internal token")
+        body = await request.json()
+        text = str(body.get("text") or "").strip()
+        latest_quotes: dict[str, dict] = {}
+        if text.lower().startswith(("!price", "!quote")):
+            for sym in container.settings.watchlist:
+                try:
+                    q = await container.market_port.quote(sym)
+                    latest_quotes[sym] = {
+                        "symbol": sym,
+                        "canonical_symbol": q.contract.canonical_symbol if q.contract else sym,
+                        "ltp": q.data.ltp,
+                        "previous_close": q.data.previous_close,
+                        "open": q.data.open,
+                        "high": q.data.high,
+                        "low": q.data.low,
+                        "volume": q.data.volume,
+                        "open_interest": q.data.open_interest,
+                    }
+                except Exception:
+                    pass
+        return handle_group_command(
+            text,
+            db=container.db,
+            settings=container.settings,
+            latest_quotes=latest_quotes or None,
+        )
 
     @app.websocket("/ws/stream")
     async def ws_stream(websocket: WebSocket):

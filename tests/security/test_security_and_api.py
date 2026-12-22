@@ -47,7 +47,18 @@ def test_end_to_end_api_paper_workflow(test_settings: Settings):
 
         po = client.post(
             "/api/execution/paper-order",
-            json={"instrument": "CRUDEOIL", "side": "BUY", "lots": 1, "order_type": "MARKET"},
+            json={
+                "instrument": "CRUDEOIL",
+                "asset_class": "option",
+                "option_type": "CE",
+                "strike_inr": 5850,
+                "expiry": "2027-01-15",
+                "side": "BUY",
+                "position_effect": "OPEN_LONG",
+                "lots": 1,
+                "order_type": "LIMIT",
+                "limit_price": 84.0,
+            },
         )
         assert po.status_code == 200
         assert po.json()["status"] == "FILLED"

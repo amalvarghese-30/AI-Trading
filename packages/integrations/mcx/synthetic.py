@@ -109,14 +109,14 @@ class SyntheticMarketDataAdapter(MarketDataPort):
     async def instrument(self, symbol: str) -> Contract:
         sym = symbol.upper()
         barrels = 100 if sym == "CRUDEOIL" else 10
-        exp = date(2026, 12, 18)
+        exp = date(2027, 1, 19)
         return Contract(
-            security_id="576264" if sym == "CRUDEOIL" else "576265",
+            security_id="580377" if sym == "CRUDEOIL" else "580378",
             underlying_symbol=sym,
-            trading_symbol=f"{sym}18DEC26FUT",
+            trading_symbol=f"{sym}19JAN27FUT",
             canonical_symbol=f"{sym}@{exp.isoformat()}",
             expiry_date=exp,
-            expiry_month="2026-12",
+            expiry_month="2027-01",
             contract_size_barrels=barrels,
             tick_size_paise=100,
             tick_size_inr=1.0,
@@ -129,12 +129,12 @@ class SyntheticMarketDataAdapter(MarketDataPort):
 
     async def contracts_active(self) -> dict[str, ActiveContractRef]:
         return {
-            "CRUDEOIL": ActiveContractRef(root="CRUDEOIL", security_id="576264", trading_symbol="CRUDEOIL18DEC26FUT", expiry_date=date(2026, 12, 18), provenance=self._prov()),
-            "CRUDEOILM": ActiveContractRef(root="CRUDEOILM", security_id="576265", trading_symbol="CRUDEOILM18DEC26FUT", expiry_date=date(2026, 12, 18), provenance=self._prov()),
+            "CRUDEOIL": ActiveContractRef(root="CRUDEOIL", security_id="580377", trading_symbol="CRUDEOIL19JAN27FUT", expiry_date=date(2027, 1, 19), provenance=self._prov()),
+            "CRUDEOILM": ActiveContractRef(root="CRUDEOILM", security_id="580378", trading_symbol="CRUDEOILM19JAN27FUT", expiry_date=date(2027, 1, 19), provenance=self._prov()),
         }
 
     async def contracts_expiries(self) -> dict[str, list[date]]:
-        return {"CRUDEOIL": [date(2026, 12, 18)], "CRUDEOILM": [date(2026, 12, 18)]}
+        return {"CRUDEOIL": [date(2027, 1, 19)], "CRUDEOILM": [date(2027, 1, 19)]}
 
     async def quote(self, symbol: str, *, rest: bool = True) -> MarketQuote:
         contract = await self.instrument(symbol)
@@ -278,20 +278,44 @@ class SyntheticMarketDataAdapter(MarketDataPort):
         return IndicatorSeries(indicator=kind.upper(), params=params or {}, timeframe=tf, data_status=DataStatus.SIMULATED, provenance=self._prov())
 
     async def options_expiries(self, root: str | None = None) -> list[date]:
-        return [date(2026, 12, 16)]
+        return [date(2027, 1, 15)]
 
     async def options_contracts(self, root: str, *, expiry: date | str | None = None, option_type: OptionType | str | None = None) -> list[Contract]:
-        return []
+        sym = root.upper()
+        exp = date.fromisoformat(str(expiry)[:10]) if expiry else date(2027, 1, 15)
+        barrels = 100 if sym == "CRUDEOIL" else 10
+        out: list[Contract] = []
+        for idx, ot in enumerate((OptionType.CE, OptionType.PE)):
+            if option_type and ot.value != str(option_type).upper():
+                continue
+            out.append(
+                Contract(
+                    security_id=f"{'588' if sym == 'CRUDEOIL' else '589'}{680 + idx}",
+                    underlying_symbol=sym,
+                    trading_symbol=f"{sym}15JAN275850{ot.value}",
+                    canonical_symbol=f"{sym}@{exp.isoformat()}:5850{ot.value}",
+                    instrument_type="OPTFUT",
+                    option_type=ot,
+                    strike_inr=5850.0,
+                    expiry_date=exp,
+                    expiry_month=exp.strftime("%Y-%m"),
+                    contract_size_barrels=barrels,
+                    tick_size_paise=10,
+                    tick_size_inr=0.1,
+                    provenance=self._prov(),
+                )
+            )
+        return out
 
     async def options_chain(self, root: str, *, expiry: date | str | None = None, strikes: int = 12) -> OptionChain:
         return OptionChain(
             root=InstrumentRoot(root.upper()),
-            expiry=date(2026, 12, 16),
+            expiry=date(2027, 1, 15),
             underlying_ltp=5840.0,
             atm_strike=5850.0,
             legs=[
-                OptionLeg(strike_inr=5850.0, option_type=OptionType.CE, ltp=84.0, bid=82.0, ask=86.0, iv=0.33, delta=0.50),
-                OptionLeg(strike_inr=5850.0, option_type=OptionType.PE, ltp=91.0, bid=89.0, ask=93.0, iv=0.33, delta=-0.50),
+                OptionLeg(security_id="588680", trading_symbol=f"{root.upper()}15JAN275850CE", canonical_symbol=f"{root.upper()}@2027-01-15:5850CE", strike_inr=5850.0, option_type=OptionType.CE, ltp=84.0, bid=82.0, ask=86.0, iv=0.33, delta=0.50),
+                OptionLeg(security_id="588681", trading_symbol=f"{root.upper()}15JAN275850PE", canonical_symbol=f"{root.upper()}@2027-01-15:5850PE", strike_inr=5850.0, option_type=OptionType.PE, ltp=91.0, bid=89.0, ask=93.0, iv=0.33, delta=-0.50),
             ],
             data_status=DataStatus.SIMULATED,
             provenance=self._prov(),
