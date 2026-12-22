@@ -413,9 +413,72 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def history_backfill_resume(job_id: str, _u=Depends(require_role(Role.OWNER, Role.RESEARCHER))):
         return await container.backfill_service.run_backfill(job_id=job_id)
 
+    def _merged_recorder_status() -> dict:
+        from sqlalchemy import select
+        from packages.db.models import AuditLog
+
+        base = container.tick_recorder.status()
+        with container.db.session() as s:
+            snap = s.execute(
+                select(AuditLog)
+                .where(AuditLog.entity_type == "OPERATIONS_SNAPSHOT", AuditLog.entity_id == "worker")
+                .limit(1)
+            ).scalar_one_or_none()
+        if snap and isinstance(snap.after, dict):
+            ws = snap.after.get("tick_recorder")
+            if isinstance(ws, dict):
+                wd = ws.get("details") if isinstance(ws.get("details"), dict) else {}
+                if "enabled" in ws:
+                    base["enabled"] = bool(ws["enabled"])
+                if isinstance(wd.get("recorded_count"), int) and wd["recorded_count"] > int(base.get("recorded_count") or 0):
+                    base["recorded_count"] = wd["recorded_count"]
+                if isinstance(wd.get("dropped_count"), int) and wd["dropped_count"] > int(base.get("dropped_count") or 0):
+                    base["dropped_count"] = wd["dropped_count"]
+                if isinstance(wd.get("disconnect_count"), int) and wd["disconnect_count"] > int(base.get("disconnect_count") or 0):
+                    base["disconnect_count"] = wd["disconnect_count"]
+                if isinstance(wd.get("files_count"), int) and wd["files_count"] > int(base.get("files_count") or 0):
+                    base["files_count"] = wd["files_count"]
+                if isinstance(wd.get("disk_bytes"), int) and wd["disk_bytes"] > int(base.get("disk_bytes") or 0):
+                    base["disk_bytes"] = wd["disk_bytes"]
+                if not base.get("last_tick_at"):
+                    base["last_tick_at"] = wd.get("last_tick_at") or ws.get("last_data_at") or ws.get("last_success_at")
+                if not base.get("paused_reason") and wd.get("paused_reason"):
+                    base["paused_reason"] = wd["paused_reason"]
+                base["worker_state_synced"] = True
+        return base
+
+    def _merged_options_collector_status() -> dict:
+        from sqlalchemy import select
+        from packages.db.models import AuditLog
+
+        base = container.options_collector.status()
+        with container.db.session() as s:
+            snap = s.execute(
+                select(AuditLog)
+                .where(AuditLog.entity_type == "OPERATIONS_SNAPSHOT", AuditLog.entity_id == "worker")
+                .limit(1)
+            ).scalar_one_or_none()
+        if snap and isinstance(snap.after, dict):
+            ws = snap.after.get("options_collector")
+            if isinstance(ws, dict):
+                wd = ws.get("details") if isinstance(ws.get("details"), dict) else {}
+                if "enabled" in ws:
+                    base["enabled"] = bool(ws["enabled"])
+                worker_captured = wd.get("captured_count")
+                if isinstance(worker_captured, int) and worker_captured > int(base.get("captured_count") or 0):
+                    base["captured_count"] = worker_captured
+                elif int(base.get("captured_count") or 0) == 0 and int(base.get("total_snapshots_stored") or 0) > 0:
+                    base["captured_count"] = int(base["total_snapshots_stored"])
+                if not base.get("last_captured_at"):
+                    base["last_captured_at"] = wd.get("last_captured_at") or ws.get("last_success_at")
+                if not base.get("last_error") and ws.get("last_error"):
+                    base["last_error"] = ws["last_error"]
+                base["worker_state_synced"] = True
+        return base
+
     @app.get("/api/recorder/status")
     async def recorder_status(_u=Depends(get_current_user)):
-        return container.tick_recorder.status()
+        return _merged_recorder_status()
 
     @app.post("/api/recorder/start")
     async def recorder_start(_u=Depends(require_role(Role.OWNER))):
@@ -505,7 +568,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/options/collector/status")
     async def options_collector_status(_u=Depends(get_current_user)):
-        return container.options_collector.status()
+        return _merged_options_collector_status()
 
     @app.post("/api/options/collector/start")
     async def options_collector_start(_u=Depends(require_role(Role.OWNER))):
@@ -672,8 +735,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "db_dialect": container.db.engine.dialect.name,
             "disk": {"used_pct": used_pct, "free_mb": free_mb, "alert_level": disk_level},
             "worker": get_worker_status(container.db),
-            "tick_recorder": container.tick_recorder.status(),
-            "options_collector": container.options_collector.status(),
+            "tick_recorder": _merged_recorder_status(),
+            "options_collector": _merged_options_collector_status(),
             "shadow_observer": container.shadow_observer.status() if container.shadow_observer else {"enabled": False},
             "control_plane": ops_snap,
         }

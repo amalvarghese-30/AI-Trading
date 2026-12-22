@@ -829,12 +829,23 @@ export function App() {
         )}
 
         {/* PHASE 4: HISTORICAL INTELLIGENCE & STRATEGY RESEARCH LAB */}
-        {view === "research_lab" && (
+        {view === "research_lab" && (() => {
+          const researchTf = ["15m", "1h", "1d"].includes(timeframe) ? timeframe : "15m";
+          const activeSecId =
+            overview?.quote?.contract?.security_id ||
+            overview?.contracts?.find((c: any) => String(c?.symbol || c?.underlying_symbol || "").toUpperCase() === symbol.toUpperCase())?.security_id ||
+            overview?.contracts?.find((c: any) => String(c?.canonical_symbol || "").toUpperCase().startsWith(`${symbol.toUpperCase()}@`))?.security_id ||
+            "";
+          const regimeUrl = `/api/research/regimes/current?instrument=${symbol}&timeframe=${researchTf}${activeSecId ? `&security_id=${encodeURIComponent(activeSecId)}` : ""}`;
+          return (
           <div className="space-y-4">
             <div className="rounded-lg border p-4 flex flex-wrap items-center justify-between gap-2" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
               <div>
                 <h2 className="text-sm font-bold">Historical Intelligence &amp; Strategy Research Lab</h2>
-                <p className="text-xs" style={{ color: "var(--text-secondary)" }}>Backfill MCX history, evaluate 20-agent attribution, compare strategies under mcx-crude-2026-v1 costs, and run ML walk-forward validation.</p>
+                <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  Backfill MCX history, evaluate 20-agent attribution, compare strategies under mcx-crude-2026-v1 costs, and run ML walk-forward validation.
+                  {researchTf !== timeframe ? ` (Research uses ${researchTf} candles; chart is ${timeframe})` : ""}
+                </p>
               </div>
               <div className="flex flex-wrap gap-2">
                 <button
@@ -849,10 +860,10 @@ export function App() {
                         apiGet("/api/research/daily-report"),
                         apiGet("/api/research/jobs?limit=15"),
                         apiGet("/api/system/operations"),
-                        apiGet(`/api/research/regimes/current?instrument=${symbol}&timeframe=${timeframe}`).catch((err: any) => ({
+                        apiGet(regimeUrl).catch((err: any) => ({
                           error: String(err?.message || "CONTRACT_AMBIGUOUS"),
                         })),
-                        apiGet(`/api/research/datasets/${symbol}/${timeframe}/manifest`),
+                        apiGet(`/api/research/datasets/${symbol}/${researchTf}/manifest`),
                         apiGet("/api/research/shadow/status"),
                         apiGet("/api/research/shadow/readiness"),
                       ]);
@@ -900,12 +911,12 @@ export function App() {
                   onClick={async () => {
                     setLoading(true);
                     try {
-                      const j1: any = await apiPost("/api/research/jobs", { job_type: "strategy_compare", instrument: symbol, timeframe: timeframe });
-                      const j2: any = await apiPost("/api/research/jobs", { job_type: "ml_evaluate", instrument: symbol, timeframe: timeframe });
+                      const j1: any = await apiPost("/api/research/jobs", { job_type: "strategy_compare", instrument: symbol, timeframe: researchTf });
+                      const j2: any = await apiPost("/api/research/jobs", { job_type: "ml_evaluate", instrument: symbol, timeframe: researchTf });
                       const [rj, so] = await Promise.all([apiGet("/api/research/jobs?limit=15"), apiGet("/api/system/operations")]);
                       setResearchJobs(rj);
                       setSysOps(so);
-                      setNotice(`Queued async jobs: ${j1.job_id}, ${j2.job_id}${j1.worker_available ? "" : " (waiting for worker)"}`);
+                      setNotice(`Queued async jobs (${researchTf}): ${j1.job_id}, ${j2.job_id}${j1.worker_available ? "" : " (waiting for worker)"}`);
                     } catch (e: any) { setError(e?.message || "Failed to enqueue research jobs"); }
                     finally { setLoading(false); }
                   }}
@@ -918,12 +929,12 @@ export function App() {
                   onClick={async () => {
                     setLoading(true);
                     try {
-                      const j1: any = await apiPost("/api/research/jobs", { job_type: "regime_strategy_evaluation", instrument: symbol, timeframe: timeframe });
-                      const j2: any = await apiPost("/api/research/jobs", { job_type: "ml_dependence_evaluation", instrument: symbol, timeframe: timeframe });
+                      const j1: any = await apiPost("/api/research/jobs", { job_type: "regime_strategy_evaluation", instrument: symbol, timeframe: researchTf });
+                      const j2: any = await apiPost("/api/research/jobs", { job_type: "ml_dependence_evaluation", instrument: symbol, timeframe: researchTf });
                       const [rj, so] = await Promise.all([apiGet("/api/research/jobs?limit=15"), apiGet("/api/system/operations")]);
                       setResearchJobs(rj);
                       setSysOps(so);
-                      setNotice(`Queued Phase 7 jobs: ${j1.job_id}, ${j2.job_id}`);
+                      setNotice(`Queued Phase 7 jobs (${researchTf}): ${j1.job_id}, ${j2.job_id}`);
                     } catch (e: any) { setError(e?.message || "Failed to enqueue Phase 7 jobs"); }
                     finally { setLoading(false); }
                   }}
@@ -1227,7 +1238,8 @@ export function App() {
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
       </main>
     </div>
   );

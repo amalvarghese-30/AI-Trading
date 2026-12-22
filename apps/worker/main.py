@@ -231,7 +231,13 @@ async def run_worker(
     async def _do_contract_sync() -> None:
         try:
             res = await asyncio.wait_for(sync_contracts_to_db(container.db, container.market_port, cfg.watchlist), timeout=per_call_timeout_s * 2)
-            sup.mark_attempt("contract_calendar_sync", success=True, details=res)
+            sup.mark_attempt(
+                "contract_calendar_sync",
+                success=True,
+                data_freshness="LIVE",
+                last_data_at=timeutil.now_utc().isoformat(),
+                details=res,
+            )
         except Exception as exc:
             sup.mark_attempt("contract_calendar_sync", success=False, error=f"{type(exc).__name__}: {exc}")
         finally:
@@ -264,10 +270,13 @@ async def run_worker(
                     break
                 finally:
                     backfill_inflight.discard(pair)
+            ok_bf = not partial or bool(completed_pairs)
             sup.mark_attempt(
                 "historical_backfill",
-                success=not partial or bool(completed_pairs),
+                success=ok_bf,
                 activity_state="PARTIAL_BUDGET" if partial else "ACTIVE",
+                data_freshness="LIVE" if ok_bf else "DEGRADED",
+                last_data_at=timeutil.now_utc().isoformat() if ok_bf else None,
                 details={"completed": completed_pairs, "partial_budget": partial},
             )
         except Exception as exc:
@@ -296,7 +305,13 @@ async def run_worker(
     async def _do_news() -> None:
         try:
             added = await asyncio.wait_for(container.poll_news(), timeout=per_call_timeout_s * 2)
-            sup.mark_attempt("news_intelligence", success=True, details={"last_added": added})
+            sup.mark_attempt(
+                "news_intelligence",
+                success=True,
+                data_freshness="LIVE",
+                last_data_at=timeutil.now_utc().isoformat(),
+                details={"last_added": added},
+            )
             log.info("News poll completed: added=%d", added)
         except Exception as exc:
             sup.mark_attempt("news_intelligence", success=False, error=f"{type(exc).__name__}: {exc}")
@@ -308,7 +323,13 @@ async def run_worker(
         try:
             for inst in cfg.watchlist:
                 await asyncio.wait_for(container.run_research_cycle(inst), timeout=per_call_timeout_s * 3)
-            sup.mark_attempt("autonomous_research", success=True, details={"instruments": cfg.watchlist})
+            sup.mark_attempt(
+                "autonomous_research",
+                success=True,
+                data_freshness="LIVE",
+                last_data_at=timeutil.now_utc().isoformat(),
+                details={"instruments": cfg.watchlist},
+            )
         except Exception as exc:
             sup.mark_attempt("autonomous_research", success=False, error=f"{type(exc).__name__}: {exc}")
         finally:
@@ -373,7 +394,13 @@ async def run_worker(
                     timeout_s=per_call_timeout_s,
                 )
                 rec[inst] = res
-            sup.mark_attempt("shadow_reconciler", success=True, details={"last_reconciled": rec})
+            sup.mark_attempt(
+                "shadow_reconciler",
+                success=True,
+                data_freshness="LIVE",
+                last_data_at=timeutil.now_utc().isoformat(),
+                details={"last_reconciled": rec},
+            )
         except Exception as exc:
             sup.mark_attempt("shadow_reconciler", success=False, error=f"{type(exc).__name__}: {exc}")
         finally:
