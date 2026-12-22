@@ -27,7 +27,7 @@ async def test_fixture_adapter_and_contract_resolver(test_settings: Settings):
     assert contract.security_id == "576264"
 
     with pytest.raises(ContractResolutionError):
-        await resolver.resolve_active("CRUDEOIL", as_of_date=date(2026, 12, 25), refresh=True)
+        await resolver.resolve_active("CRUDEOIL", as_of_date=date(2027, 1, 25), refresh=True)
 
     with pytest.raises(NotSupported):
         await adapter.history_trades("CRUDEOIL")

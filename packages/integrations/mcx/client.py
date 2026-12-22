@@ -552,7 +552,7 @@ class McxClient(MarketDataPort):
         raw = await self._request("GET", f"/api/v1/history/available/{symbol}")
         return HistoryAvailability(
             symbol=symbol.upper(),
-            supported_timeframes=tuple(raw.get("supportedTimeframes") or ()),
+            supported_timeframes=tuple(raw.get("supportedCandleTimeframes") or raw.get("supportedTimeframes") or ()),
             intraday_max_lookback_years=raw.get("intradayMaxLookbackYears"),
             max_window_days_per_request=raw.get("maxWindowDaysPerRequest"),
             daily_lookback=raw.get("dailyLookback"),
