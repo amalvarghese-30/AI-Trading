@@ -72,6 +72,16 @@ export const CandleChart: React.FC<Props> = ({
         borderColor: isDark ? "#2a2e39" : "#e0e3eb",
         timeVisible: true,
         secondsVisible: false,
+        tickMarkFormatter: (time: number) => {
+          const d = new Date(time * 1000);
+          return d.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hour12: false });
+        },
+      },
+      localization: {
+        timeFormatter: (time: number) => {
+          const d = new Date(time * 1000);
+          return d.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false }) + " IST";
+        },
       },
       rightPriceScale: {
         borderColor: isDark ? "#2a2e39" : "#e0e3eb",
@@ -185,7 +195,8 @@ export const CandleChart: React.FC<Props> = ({
         high: liveTick.price,
         low: liveTick.price,
         close: liveTick.price,
-        volume: liveTick.volume ?? null,
+        // Do not seed a new bar with cumulative day volume from quote snapshots
+        volume: null,
       };
     } else {
       nextBar = {
@@ -194,7 +205,8 @@ export const CandleChart: React.FC<Props> = ({
         high: Math.max(prev.high, liveTick.price),
         low: Math.min(prev.low, liveTick.price),
         close: liveTick.price,
-        volume: liveTick.volume ?? prev.volume,
+        // Keep per-bar candle volume intact; live SSE quotes report cumulative day volume
+        volume: prev.volume,
       };
     }
 
