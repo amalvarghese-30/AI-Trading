@@ -494,8 +494,8 @@ async def run_worker(
                                 exit_reason=outcome["exit_reason"],
                             )
                             await wa.send_text(msg)
-                    except Exception:
-                        pass
+                    except Exception as wa_exc:
+                        log.debug("WhatsApp auto-exit notify skipped: %s", wa_exc)
         except Exception as exc:
             log.warning("Option exit monitor error: %s", exc)
         finally:

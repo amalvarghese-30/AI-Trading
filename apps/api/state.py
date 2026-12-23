@@ -493,8 +493,8 @@ class AppContainer:
                                         from services.notifications.whatsapp import WhatsAppNotifier
 
                                         await WhatsAppNotifier(self.settings).notify_order(auto_order, is_auto=True)
-                                    except Exception:
-                                        pass
+                                    except Exception as wa_exc:
+                                        log.debug("WhatsApp auto-order notify skipped: %s", wa_exc)
                             else:
                                 log.warning("Auto-order skipped: no valid option quote for %s", opt_sym)
                         else:

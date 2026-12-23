@@ -468,29 +468,40 @@ class AuditRepository:
                     .scalars()
                     .all()
                 )
+                skipped_docs = 0
                 for dr in doc_rows:
                     try:
-                        grade = SourceGrade(dr.source_grade)
-                    except ValueError:
-                        grade = SourceGrade.ESTABLISHED_PUBLISHER
-                    doc = NewsDocument(
-                        document_id=dr.document_id,
-                        source_slug=dr.source_slug,
-                        source_grade=grade,
-                        url=dr.url,
-                        canonical_url=dr.canonical_url,
-                        title=dr.title,
-                        summary=dr.summary,
-                        language=dr.language or "en",
-                        published_at=self._ensure_utc(dr.published_at),
-                        first_seen_at=self._ensure_utc(dr.first_seen_at) or timeutil.now_utc(),
-                        fetched_at=self._ensure_utc(dr.fetched_at) or timeutil.now_utc(),
-                        article_hash=dr.article_hash,
-                        extraction_method=dr.extraction_method or "rss",
-                        is_syndicated=bool(dr.is_syndicated),
-                    )
-                    archive._docs_by_url.setdefault(doc.canonical_url, doc)
-                    archive._docs_by_hash.setdefault(doc.article_hash, doc)
+                        try:
+                            grade = SourceGrade(dr.source_grade)
+                        except ValueError:
+                            grade = SourceGrade.ESTABLISHED_PUBLISHER
+                        pub_at = self._ensure_utc(dr.published_at)
+                        first_seen = self._ensure_utc(dr.first_seen_at) or timeutil.now_utc()
+                        if pub_at is not None and first_seen < pub_at:
+                            first_seen = pub_at
+                        doc = NewsDocument(
+                            document_id=dr.document_id,
+                            source_slug=dr.source_slug,
+                            source_grade=grade,
+                            url=dr.url,
+                            canonical_url=dr.canonical_url,
+                            title=dr.title,
+                            summary=dr.summary,
+                            language=dr.language or "en",
+                            published_at=pub_at,
+                            first_seen_at=first_seen,
+                            fetched_at=self._ensure_utc(dr.fetched_at) or timeutil.now_utc(),
+                            article_hash=dr.article_hash,
+                            extraction_method=dr.extraction_method or "rss",
+                            is_syndicated=bool(dr.is_syndicated),
+                        )
+                        archive._docs_by_url.setdefault(doc.canonical_url, doc)
+                        archive._docs_by_hash.setdefault(doc.article_hash, doc)
+                    except Exception as row_exc:
+                        skipped_docs += 1
+                        log.debug("Skipping malformed news doc %s during hydrate: %s", getattr(dr, "document_id", "?"), row_exc)
+                if skipped_docs:
+                    log.debug("Hydrate news archive skipped %d malformed document(s)", skipped_docs)
             for ev in self.query_news_events(as_of=timeutil.now_utc(), limit=limit, relevant_only=False):
                 archive._events.setdefault(ev.event_id, ev)
                 loaded += 1

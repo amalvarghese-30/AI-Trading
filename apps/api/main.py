@@ -428,8 +428,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 from services.notifications.whatsapp import WhatsAppNotifier
 
                 await WhatsAppNotifier(container.settings).notify_order(rec.model_dump(mode="json"), is_auto=False)
-            except Exception:
-                pass
+            except Exception as wa_exc:
+                import logging
+
+                logging.getLogger(__name__).debug("WhatsApp manual order notify skipped: %s", wa_exc)
         return rec.model_dump(mode="json")
 
     # ------------------------------------------------------------------ results, models, ops, settings
@@ -1560,8 +1562,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "open_interest": q.data.open_interest,
                     }
                 )
-            except Exception:
-                pass
+            except Exception as wa_exc:
+                import logging
+
+                logging.getLogger(__name__).debug("WhatsApp manual order notify skipped: %s", wa_exc)
         if not quotes:
             quotes = build_market_summary_from_db(container.db, timeutil.to_ist(timeutil.now_utc()).date())
         return await WhatsAppNotifier(container.settings).send_text(format_market_event(event.upper(), quotes))
