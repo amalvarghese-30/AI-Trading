@@ -351,16 +351,16 @@ export function App() {
   return (
     <div className="min-h-screen flex flex-col" style={{ background: "var(--bg-app)", color: "var(--text-primary)" }}>
       {/* TradingView-style Top Toolbar (matching mcx.stillworks.in) */}
-      <header className="h-[52px] px-3.5 border-b flex items-center justify-between gap-3 sticky top-0 z-40" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
-        <div className="flex items-center gap-2.5 overflow-x-auto">
-          <div className="flex items-center gap-2 pr-2.5 border-r" style={{ borderColor: "var(--border)" }}>
-            <img src="https://stillworks.in/assets/logo-dark-TbW-FNmg.webp" alt="StillWorks" className="h-6" />
-            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border" style={{ background: "var(--bg-hover)", borderColor: "var(--border)", color: "var(--text-secondary)" }}>MCX INR</span>
+      <header className="min-h-[52px] px-2.5 sm:px-3.5 py-1.5 border-b flex items-center justify-between gap-2 sticky top-0 z-40" style={{ background: "var(--bg-panel)", borderColor: "var(--border)" }}>
+        <div className="flex items-center gap-2 min-w-0 overflow-x-auto">
+          <div className="flex items-center gap-2 pr-2 border-r shrink-0" style={{ borderColor: "var(--border)" }}>
+            <img src="https://stillworks.in/assets/logo-dark-TbW-FNmg.webp" alt="StillWorks" className="h-5 sm:h-6" />
+            <span className="hidden sm:inline-block text-[10px] font-bold px-1.5 py-0.5 rounded border" style={{ background: "var(--bg-hover)", borderColor: "var(--border)", color: "var(--text-secondary)" }}>MCX INR</span>
           </div>
 
-          <div className="inline-flex rounded-md p-0.5 border" style={{ background: "var(--bg-panel-alt)", borderColor: "var(--border)" }}>
+          <div className="inline-flex shrink-0 rounded-md p-0.5 border" style={{ background: "var(--bg-panel-alt)", borderColor: "var(--border)" }}>
             {(["CRUDEOIL", "CRUDEOILM"] as const).map((s) => (
-              <button key={s} onClick={() => setSymbol(s)} className="px-2.5 py-1 rounded text-[11px] font-semibold transition-colors" style={symbol === s ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}>
+              <button key={s} onClick={() => setSymbol(s)} className="px-2 sm:px-2.5 py-1 rounded text-[10px] sm:text-[11px] font-semibold whitespace-nowrap transition-colors" style={symbol === s ? { background: "var(--accent)", color: "#fff" } : { color: "var(--text-secondary)" }}>
                 {s}
               </button>
             ))}

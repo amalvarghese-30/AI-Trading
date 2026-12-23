@@ -81,6 +81,41 @@ def format_order_notification(order: dict[str, Any], *, is_auto: bool = False) -
     return "\n".join(lines)
 
 
+def format_exit_notification(
+    order: dict[str, Any],
+    *,
+    entry_price: float,
+    exit_price: float,
+    gross_pnl_inr: float,
+    total_fees_inr: float,
+    net_pnl_inr: float,
+    exit_reason: str,
+) -> str:
+    opt_type = str(order.get("option_type") or "").upper()
+    type_lbl = "CALL (CE)" if opt_type == "CE" else ("PUT (PE)" if opt_type == "PE" else "OPTION")
+    sym = order.get("trading_symbol") or order.get("canonical_symbol") or "--"
+    pnl_emoji = "🟢" if net_pnl_inr > 0 else ("🔴" if net_pnl_inr < 0 else "⚪")
+    trig_emoji = "🎯" if exit_reason == "TARGET" else ("🛑" if exit_reason in ("STOP", "KILL_SWITCH") else "⏱️")
+    ts_ist = timeutil.to_ist(timeutil.now_utc()).strftime("%d-%b-%Y %H:%M:%S IST")
+    return "\n".join(
+        [
+            f"{trig_emoji} *AUTO EXIT — {exit_reason} ({order.get('status', 'FILLED')})*",
+            "━━━━━━━━━━━━━━━━━━━━",
+            f"📄 *Contract:* `{sym}`",
+            f"🆔 *Security ID:* `{order.get('security_id') or '--'}`",
+            f"🧭 *Action:* *SELL · {type_lbl}* (CLOSE_LONG)",
+            f"📦 *Closed Qty:* {order.get('lots', 0)} lot(s)",
+            f"💵 *Entry → Exit:* {_fmt_price(entry_price)} → {_fmt_price(exit_price)}",
+            f"{pnl_emoji} *Gross P&L:* {_fmt_price(gross_pnl_inr)}",
+            f"💸 *Total Fees:* {_fmt_price(total_fees_inr)}",
+            f"🏁 *Net P&L:* *{_fmt_price(net_pnl_inr)}*",
+            f"🔖 *Order ID:* `{order.get('client_order_id') or '--'}`",
+            f"🏷️ *Mode:* PAPER · Paper Auto-Execute: ON · Real Money: OFF",
+            f"🕒 *Time:* {ts_ist}",
+        ]
+    )
+
+
 def format_market_event(event: str, quotes: list[dict[str, Any]], *, ist_now: datetime | None = None) -> str:
     now_ist = ist_now or timeutil.to_ist(timeutil.now_utc())
     is_open = event.upper() == "OPEN"

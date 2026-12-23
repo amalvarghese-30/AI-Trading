@@ -118,7 +118,7 @@ DEFAULT_NEWS_SOURCES: tuple[NewsSource, ...] = (
         feed_url="https://economictimes.indiatimes.com/markets/commodities/rssfeeds/1808152121.cms",
         access_method="rss",
         licence_note="Public RSS feed; link & attribute Economic Times.",
-        enabled=True,
+        enabled=False,
     ),
     NewsSource(
         source_id="src_mcx",

@@ -151,6 +151,8 @@ class OrderRecord(StrictModel):
     ordered_lots: int
     limit_price: float | None = None
     reference_price: float | None = None
+    stop_price: float | None = None
+    target_price: float | None = None
     status: OrderStatus
     origin: OrderOrigin = OrderOrigin.PAPER
     idempotency_key: str | None = None

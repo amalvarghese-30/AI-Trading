@@ -8,15 +8,18 @@ from datetime import datetime
 from sqlalchemy import desc, select
 
 from packages.common import timeutil
+from packages.common.ids import new_id
 from packages.db.base import Database
 from packages.db.models import (
     DecisionPacketRow,
     EnsembleRunRow,
+    FillRow,
     JobRun,
     LLMDecisionRow,
     NewsDocumentRow,
     NewsEventRow,
     OrderRow,
+    PositionRow,
     RiskDecisionRow,
 )
 from packages.schemas.agents import AgentOutput
@@ -188,6 +191,134 @@ class AuditRepository:
                 )
         except Exception as exc:
             log.warning("Failed to persist order %s: %s", order.client_order_id, exc)
+
+    def has_open_option_position(self, instrument: str, option_type: str | None = None) -> bool:
+        """Durable DB check preventing duplicate same-side option stacking across restarts."""
+        try:
+            with self._db.session() as s:
+                stmt = select(PositionRow).where(
+                    PositionRow.instrument == instrument.upper(),
+                    PositionRow.status == "OPEN",
+                )
+                if option_type:
+                    stmt = stmt.where(PositionRow.option_type == option_type.upper())
+                return s.execute(stmt.limit(1)).scalar_one_or_none() is not None
+        except Exception as exc:
+            log.warning("Failed to check open option position for %s: %s", instrument, exc)
+            return False
+
+    def save_order_execution(
+        self,
+        order: OrderRecord,
+        *,
+        stop_price: float | None = None,
+        target_price: float | None = None,
+        close_position_id: str | None = None,
+        exit_reason: str | None = None,
+    ) -> dict | None:
+        """Persist OrderRow, FillRow, and open/close PositionRow atomically for FILLED orders."""
+        self.save_order(order)
+        if order.status.value not in ("FILLED", "PARTIALLY_FILLED") or not order.filled_lots or not order.average_fill_price:
+            return None
+        mult = int(order.units_per_lot or (100 if order.instrument.upper() == "CRUDEOIL" else 10))
+        eff = order.position_effect.value if order.position_effect is not None else None
+        fill_px = float(order.average_fill_price)
+        fees = float(order.fees_inr or 0.0)
+        now = order.completed_at or timeutil.now_utc()
+        try:
+            with self._db.session() as s:
+                s.merge(
+                    FillRow(
+                        fill_id=new_id("fill"),
+                        client_order_id=order.client_order_id,
+                        exchange_order_id=order.exchange_order_id,
+                        instrument=order.instrument,
+                        security_id=order.security_id,
+                        canonical_symbol=order.canonical_symbol,
+                        trading_symbol=order.trading_symbol,
+                        option_type=order.option_type,
+                        strike_inr=order.strike_inr,
+                        position_effect=eff,
+                        side=order.side.value,
+                        lots=order.filled_lots,
+                        price=fill_px,
+                        fees_inr=fees,
+                        is_partial=(order.status.value == "PARTIALLY_FILLED"),
+                        filled_at=now,
+                    )
+                )
+
+                # Closing an existing position
+                if close_position_id or eff in ("CLOSE_LONG", "CLOSE_SHORT"):
+                    pos = None
+                    if close_position_id:
+                        pos = s.execute(select(PositionRow).where(PositionRow.position_id == close_position_id)).scalar_one_or_none()
+                    if pos is None:
+                        pos = s.execute(
+                            select(PositionRow)
+                            .where(PositionRow.security_id == order.security_id, PositionRow.status == "OPEN")
+                            .order_by(PositionRow.opened_at)
+                            .limit(1)
+                        ).scalar_one_or_none()
+                    if pos is not None:
+                        close_lots = min(int(pos.lots), int(order.filled_lots))
+                        entry_px = float(pos.entry_average_price)
+                        pos_mult = int(pos.units_per_lot or mult)
+                        gross_pnl = (fill_px - entry_px) * close_lots * pos_mult if pos.side == "BUY" else (entry_px - fill_px) * close_lots * pos_mult
+                        total_fees = float(pos.fees_inr or 0.0) + fees
+                        pos.exit_average_price = fill_px
+                        pos.exit_reason = exit_reason or order.exit_trigger or "CLOSE"
+                        pos.realized_pnl_inr = round(float(pos.realized_pnl_inr or 0.0) + gross_pnl, 2)
+                        pos.fees_inr = round(total_fees, 2)
+                        if close_lots >= int(pos.lots):
+                            pos.status = "CLOSED"
+                            pos.closed_at = now
+                        else:
+                            pos.lots = int(pos.lots) - close_lots
+                        return {
+                            "action": "CLOSED",
+                            "position_id": pos.position_id,
+                            "entry_price": entry_px,
+                            "exit_price": fill_px,
+                            "gross_pnl_inr": round(gross_pnl, 2),
+                            "total_fees_inr": round(total_fees, 2),
+                            "net_pnl_inr": round(gross_pnl - total_fees, 2),
+                            "exit_reason": pos.exit_reason,
+                        }
+
+                # Opening a new position
+                sl = stop_price if stop_price is not None else order.stop_price
+                tg = target_price if target_price is not None else order.target_price
+                pos_id = new_id("pos")
+                s.add(
+                    PositionRow(
+                        position_id=pos_id,
+                        instrument=order.instrument,
+                        canonical_symbol=order.canonical_symbol,
+                        trading_symbol=order.trading_symbol,
+                        security_id=order.security_id,
+                        expiry=order.expiry or "",
+                        asset_class=order.asset_class or "option",
+                        option_type=order.option_type,
+                        strike_inr=order.strike_inr,
+                        position_effect=eff or "OPEN_LONG",
+                        units_per_lot=mult,
+                        side=order.side.value,
+                        lots=order.filled_lots,
+                        entry_average_price=fill_px,
+                        stop_price=sl,
+                        target_price=tg,
+                        realized_pnl_inr=0.0,
+                        fees_inr=fees,
+                        origin=order.origin.value,
+                        status="OPEN",
+                        opened_at=now,
+                    )
+                )
+                return {"action": "OPENED", "position_id": pos_id, "entry_price": fill_px, "stop_price": sl, "target_price": tg}
+        except Exception as exc:
+            log.warning("Failed to persist fill/position for %s: %s", order.client_order_id, exc)
+            return None
 
     def save_ensemble_and_agents(
         self,

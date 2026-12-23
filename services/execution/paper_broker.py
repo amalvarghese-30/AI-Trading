@@ -221,6 +221,8 @@ class PaperBroker(BrokerPort):
             filled_lots=total_filled,
             limit_price=req.limit_price,
             reference_price=req.reference_price,
+            stop_price=req.stop_price,
+            target_price=req.target_price,
             average_fill_price=round(fill_px, 2),
             status=OrderStatus.FILLED if total_filled == req.lots else OrderStatus.PARTIALLY_FILLED,
             idempotency_key=req.idempotency_key,

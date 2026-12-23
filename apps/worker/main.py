@@ -204,6 +204,7 @@ async def run_worker(
         "research": 0.0,
         "shadow_obs": 0.0,
         "shadow_rec": 0.0,
+        "option_exits": 0.0,
     }
 
     def _spawn_periodic(key: str, coro_fn) -> None:
@@ -384,6 +385,122 @@ async def run_worker(
         finally:
             next_due["shadow_obs"] = loop.time() + cfg.shadow_observer_interval_seconds
 
+    async def _do_option_exits() -> None:
+        """Monitor OPEN option positions every 30s and auto-close on STOP / TARGET / KILL_SWITCH."""
+        try:
+            from sqlalchemy import select
+            from packages.db.models import PositionRow
+            from packages.schemas.enums import OrderOrigin, OrderType
+            from packages.schemas.execution import OrderRequest
+            from services.execution.options_engine import evaluate_option_exits
+
+            with container.db.session() as s:
+                open_rows = s.execute(select(PositionRow).where(PositionRow.status == "OPEN")).scalars().all()
+            if not open_rows:
+                return
+            pos_dicts = [
+                {
+                    "position_id": p.position_id,
+                    "instrument": p.instrument,
+                    "security_id": p.security_id,
+                    "canonical_symbol": p.canonical_symbol,
+                    "trading_symbol": p.trading_symbol,
+                    "expiry": p.expiry,
+                    "option_type": p.option_type,
+                    "strike_inr": p.strike_inr,
+                    "side": p.side,
+                    "lots": p.lots,
+                    "units_per_lot": p.units_per_lot or (100 if p.instrument.upper() == "CRUDEOIL" else 10),
+                    "entry_average_price": p.entry_average_price,
+                    "stop_price": p.stop_price,
+                    "target_price": p.target_price,
+                }
+                for p in open_rows
+                if p.option_type in ("CE", "PE")
+            ]
+            if not pos_dicts:
+                return
+            quotes_map = {}
+            for p in pos_dicts:
+                sym = p["trading_symbol"] or p["canonical_symbol"]
+                if not sym or sym in quotes_map:
+                    continue
+                try:
+                    quotes_map[sym] = await asyncio.wait_for(container.market_port.quote(sym), timeout=per_call_timeout_s)
+                except Exception as exc:
+                    log.debug("Exit monitor quote fetch failed for %s: %s", sym, exc)
+
+            signals = evaluate_option_exits(
+                pos_dicts,
+                quotes_map,
+                kill_switch_active=bool(cfg.kill_switch_enabled),
+            )
+            pos_by_id = {p["position_id"]: p for p in pos_dicts}
+            for sig in signals:
+                p = pos_by_id[sig.position_id]
+                mult = int(p["units_per_lot"])
+                q = quotes_map.get(sig.trading_symbol or sig.canonical_symbol)
+                req = OrderRequest(
+                    instrument=p["instrument"],
+                    canonical_symbol=sig.canonical_symbol,
+                    security_id=sig.security_id,
+                    expiry=p["expiry"],
+                    asset_class="option",
+                    option_type=sig.option_type,
+                    strike_inr=sig.strike_inr,
+                    trading_symbol=sig.trading_symbol,
+                    position_effect=sig.position_effect,
+                    units_per_lot=mult,
+                    total_units=sig.lots_to_close * mult,
+                    tick_size_inr=0.1,
+                    side=sig.side_to_close,
+                    order_type=OrderType.MARKET,
+                    lots=sig.lots_to_close,
+                    limit_price=sig.observed_price,
+                    reference_price=sig.observed_price,
+                    exit_trigger=sig.trigger,
+                    idempotency_key=f"exit-{sig.position_id}-{sig.trigger}",
+                    origin=OrderOrigin.PAPER,
+                )
+                exit_rec = await container.paper_broker.place_order(
+                    req,
+                    market_bid=q.data.bid if q else sig.observed_price,
+                    market_ask=q.data.ask if q else sig.observed_price,
+                    contract_multiplier=mult,
+                    tick_size_inr=0.1,
+                )
+                outcome = None
+                if container.repo is not None:
+                    outcome = container.repo.save_order_execution(
+                        exit_rec,
+                        close_position_id=sig.position_id,
+                        exit_reason=sig.trigger,
+                    )
+                log.info("Auto-exit %s executed for %s (%s) @ %s", sig.trigger, sig.trading_symbol or sig.canonical_symbol, sig.position_id, exit_rec.average_fill_price)
+                if cfg.whatsapp_notifications_enabled and outcome:
+                    try:
+                        from services.notifications.whatsapp import WhatsAppNotifier, format_exit_notification
+
+                        wa = WhatsAppNotifier(cfg)
+                        st = await wa.status()
+                        if st.get("connected") and (st.get("config") or {}).get("notify_orders", True) and (st.get("config") or {}).get("target_group_jid"):
+                            msg = format_exit_notification(
+                                exit_rec.model_dump(mode="json"),
+                                entry_price=outcome["entry_price"],
+                                exit_price=outcome["exit_price"],
+                                gross_pnl_inr=outcome["gross_pnl_inr"],
+                                total_fees_inr=outcome["total_fees_inr"],
+                                net_pnl_inr=outcome["net_pnl_inr"],
+                                exit_reason=outcome["exit_reason"],
+                            )
+                            await wa.send_text(msg)
+                    except Exception:
+                        pass
+        except Exception as exc:
+            log.warning("Option exit monitor error: %s", exc)
+        finally:
+            next_due["option_exits"] = loop.time() + 30.0
+
     async def _do_shadow_rec() -> None:
         try:
             rec = {}
@@ -481,6 +598,8 @@ async def run_worker(
             _spawn_periodic("shadow_obs", _do_shadow_obs)
         if sup._services["shadow_reconciler"].enabled and now_m >= next_due["shadow_rec"]:
             _spawn_periodic("shadow_rec", _do_shadow_rec)
+        if cfg.paper_auto_execute and cfg.trading_mode.value == "PAPER" and not cfg.live_trading_enabled and now_m >= next_due["option_exits"]:
+            _spawn_periodic("option_exits", _do_option_exits)
 
         if sup._services["eod_synthesis"].enabled:
             ist_now = timeutil.to_ist(timeutil.now_utc())

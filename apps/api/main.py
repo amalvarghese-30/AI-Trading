@@ -418,7 +418,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if container.repo is not None:
             container.repo.save_risk_decision(r_dec)
-            container.repo.save_order(rec)
+            container.repo.save_order_execution(
+                rec,
+                stop_price=stop_px,
+                target_price=target_px,
+            )
         if container.settings.whatsapp_notifications_enabled:
             try:
                 from services.notifications.whatsapp import WhatsAppNotifier

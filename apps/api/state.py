@@ -432,74 +432,84 @@ class AppContainer:
                     from services.execution.options_engine import resolve_exact_option_contract
 
                     opt_type_str = "CE" if side == OrderSide.BUY else "PE"
-                    chain_auto = chain or await self.market_port.options_chain(symbol)
-                    atm_strike = chain_auto.atm_strike if chain_auto else None
-                    if atm_strike is not None and atm_strike > 0:
-                        opt_contract = await resolve_exact_option_contract(
-                            self.market_port,
-                            root=symbol,
-                            option_type=opt_type_str,
-                            strike_inr=float(atm_strike),
-                            expiry=chain_auto.expiry if chain_auto else None,
-                        )
-                        opt_sym = opt_contract.trading_symbol or opt_contract.canonical_symbol
-                        opt_quote = await self.market_port.quote(opt_sym)
-                        opt_ref = opt_quote.data.ltp
-                        opt_bid = opt_quote.data.bid if opt_quote.data.bid is not None else opt_ref
-                        opt_ask = opt_quote.data.ask if opt_quote.data.ask is not None else opt_ref
-                        if opt_ref is not None and opt_ref > 0:
-                            from packages.schemas.enums import PositionEffect
-
-                            opt_stop = round(max(0.1, opt_ref * 0.75), 2)
-                            opt_target = round(opt_ref * 1.50, 2)
-                            req = OrderRequest(
-                                instrument=symbol,
-                                canonical_symbol=opt_contract.canonical_symbol,
-                                security_id=opt_contract.security_id,
-                                expiry=opt_contract.expiry_date.isoformat(),
-                                asset_class="option",
+                    if self.repo is not None and self.repo.has_open_option_position(symbol, opt_type_str):
+                        log.info("Auto-order skipped: open %s %s option position already exists", symbol, opt_type_str)
+                    else:
+                        chain_auto = chain or await self.market_port.options_chain(symbol)
+                        atm_strike = chain_auto.atm_strike if chain_auto else None
+                        if atm_strike is not None and atm_strike > 0:
+                            opt_contract = await resolve_exact_option_contract(
+                                self.market_port,
+                                root=symbol,
                                 option_type=opt_type_str,
                                 strike_inr=float(atm_strike),
-                                trading_symbol=opt_contract.trading_symbol,
-                                position_effect=PositionEffect.OPEN_LONG,
-                                units_per_lot=opt_contract.contract_size_barrels,
-                                total_units=risk_dec.sizing.lots * opt_contract.contract_size_barrels,
-                                tick_size_inr=opt_contract.tick_size_inr,
-                                side=OrderSide.BUY,
-                                lots=risk_dec.sizing.lots,
-                                limit_price=opt_ref,
-                                reference_price=opt_ref,
-                                stop_price=opt_stop,
-                                target_price=opt_target,
-                                idempotency_key=f"auto-{decision.decision_id}",
-                                origin=OrderOrigin.PAPER,
-                                risk_decision_id=risk_dec.risk_decision_id,
+                                expiry=chain_auto.expiry if chain_auto else None,
                             )
-                            auto_rec = await self.paper_broker.place_order(
-                                req,
-                                market_bid=opt_bid,
-                                market_ask=opt_ask,
-                                contract_multiplier=opt_contract.contract_size_barrels,
-                                tick_size_inr=opt_contract.tick_size_inr,
-                            )
-                            auto_order = auto_rec.model_dump(mode="json")
-                            if self.repo is not None:
-                                self.repo.save_order(auto_rec)
-                            if self.settings.whatsapp_notifications_enabled:
-                                try:
-                                    from services.notifications.whatsapp import WhatsAppNotifier
+                            opt_sym = opt_contract.trading_symbol or opt_contract.canonical_symbol
+                            opt_quote = await self.market_port.quote(opt_sym)
+                            opt_ref = opt_quote.data.ltp
+                            opt_bid = opt_quote.data.bid if opt_quote.data.bid is not None else opt_ref
+                            opt_ask = opt_quote.data.ask if opt_quote.data.ask is not None else opt_ref
+                            if opt_ref is not None and opt_ref > 0:
+                                from packages.schemas.enums import PositionEffect
 
-                                    await WhatsAppNotifier(self.settings).notify_order(auto_order, is_auto=True)
-                                except Exception:
-                                    pass
+                                opt_stop = round(max(0.1, opt_ref * 0.75), 2)
+                                opt_target = round(opt_ref * 1.50, 2)
+                                req = OrderRequest(
+                                    instrument=symbol,
+                                    canonical_symbol=opt_contract.canonical_symbol,
+                                    security_id=opt_contract.security_id,
+                                    expiry=opt_contract.expiry_date.isoformat(),
+                                    asset_class="option",
+                                    option_type=opt_type_str,
+                                    strike_inr=float(atm_strike),
+                                    trading_symbol=opt_contract.trading_symbol,
+                                    position_effect=PositionEffect.OPEN_LONG,
+                                    units_per_lot=opt_contract.contract_size_barrels,
+                                    total_units=risk_dec.sizing.lots * opt_contract.contract_size_barrels,
+                                    tick_size_inr=opt_contract.tick_size_inr,
+                                    side=OrderSide.BUY,
+                                    lots=risk_dec.sizing.lots,
+                                    limit_price=opt_ref,
+                                    reference_price=opt_ref,
+                                    stop_price=opt_stop,
+                                    target_price=opt_target,
+                                    idempotency_key=f"auto-{decision.decision_id}",
+                                    origin=OrderOrigin.PAPER,
+                                    risk_decision_id=risk_dec.risk_decision_id,
+                                )
+                                auto_rec = await self.paper_broker.place_order(
+                                    req,
+                                    market_bid=opt_bid,
+                                    market_ask=opt_ask,
+                                    contract_multiplier=opt_contract.contract_size_barrels,
+                                    tick_size_inr=opt_contract.tick_size_inr,
+                                )
+                                auto_order = auto_rec.model_dump(mode="json")
+                                if self.repo is not None:
+                                    self.repo.save_order_execution(auto_rec, stop_price=opt_stop, target_price=opt_target)
+                                if self.settings.whatsapp_notifications_enabled:
+                                    try:
+                                        from services.notifications.whatsapp import WhatsAppNotifier
+
+                                        await WhatsAppNotifier(self.settings).notify_order(auto_order, is_auto=True)
+                                    except Exception:
+                                        pass
+                            else:
+                                log.warning("Auto-order skipped: no valid option quote for %s", opt_sym)
                         else:
-                            log.warning("Auto-order skipped: no valid option quote for %s", opt_sym)
-                    else:
-                        log.warning("Auto-order skipped: no ATM strike available for %s", symbol)
+                            log.warning("Auto-order skipped: no ATM strike available for %s", symbol)
                 except Exception as exc:
                     log.warning("Auto-order options-only routing skipped for %s: %s", symbol, exc)
 
-        stage_statuses["llm_orchestrator"] = {"status": "SUCCESS" if orch.llm_status == "COMPLETED" else orch.llm_status, "error": orch.fallback_reason}
+        _llm_reason = orch.fallback_reason or ""
+        if orch.llm_status == "COMPLETED" or _llm_reason in ("llm_disabled_quant_passthrough",):
+            _llm_stage = "SUCCESS"
+        elif _llm_reason in ("llm_disabled_and_quant_neutral", "llm_disabled"):
+            _llm_stage = "NEUTRAL"
+        else:
+            _llm_stage = orch.llm_status
+        stage_statuses["llm_orchestrator"] = {"status": _llm_stage, "error": orch.fallback_reason}
         stage_statuses["risk_gate"] = {"status": "SUCCESS" if risk_dec else "UNAVAILABLE", "error": None if risk_dec else "not_evaluated_no_trade"}
         result_id = new_id("res")
         completed_at = timeutil.now_utc()

@@ -235,3 +235,106 @@ def test_no_tradingview_embed_or_data_feed_in_dashboard():
             txt = p.read_text(encoding="utf-8", errors="ignore").lower()
             assert "tradingview.com" not in txt, f"Found tradingview.com reference in {p}"
             assert "tv.js" not in txt, f"Found tv.js reference in {p}"
+
+
+def test_position_persistence_duplicate_guard_and_stop_loss_close(tmp_path):
+    import asyncio
+    from sqlalchemy import select
+    from packages.db.models import FillRow, PositionRow
+    from packages.schemas.enums import OrderType
+    from packages.schemas.execution import OrderRequest
+    from services.execution.options_engine import evaluate_option_exits
+    from services.notifications.whatsapp import format_exit_notification
+
+    app = create_app(_settings(tmp_path))
+    c = app.state.container
+    req = OrderRequest(
+        instrument="CRUDEOIL",
+        canonical_symbol="CRUDEOIL@2027-01-15:7800CE",
+        security_id="588682",
+        expiry="2027-01-15",
+        asset_class="option",
+        option_type="CE",
+        strike_inr=7800.0,
+        trading_symbol="CRUDEOIL15JAN277800CE",
+        position_effect=PositionEffect.OPEN_LONG,
+        units_per_lot=100,
+        total_units=100,
+        tick_size_inr=0.1,
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        lots=1,
+        limit_price=313.5,
+        reference_price=313.5,
+        stop_price=235.13,
+        target_price=470.25,
+    )
+    open_rec = asyncio.run(c.paper_broker.place_order(req, market_bid=313.0, market_ask=313.5, contract_multiplier=100, tick_size_inr=0.1))
+    assert open_rec.stop_price == 235.13
+    assert open_rec.target_price == 470.25
+
+    res_open = c.repo.save_order_execution(open_rec, stop_price=235.13, target_price=470.25)
+    assert res_open and res_open["action"] == "OPENED"
+    assert c.repo.has_open_option_position("CRUDEOIL", "CE") is True
+    assert c.repo.has_open_option_position("CRUDEOIL", "PE") is False
+
+    # Simulate price dropping to 211.0 (below SL 235.13) -> auto STOP close
+    with c.db.session() as s:
+        p = s.execute(select(PositionRow).where(PositionRow.position_id == res_open["position_id"])).scalar_one()
+        pos_dict = {
+            "position_id": p.position_id,
+            "security_id": p.security_id,
+            "canonical_symbol": p.canonical_symbol,
+            "trading_symbol": p.trading_symbol,
+            "option_type": p.option_type,
+            "strike_inr": p.strike_inr,
+            "side": p.side,
+            "lots": p.lots,
+            "stop_price": p.stop_price,
+            "target_price": p.target_price,
+        }
+    sigs = evaluate_option_exits([pos_dict], {"CRUDEOIL15JAN277800CE": _fake_opt_quote(211.0, status=DataStatus.LIVE)})
+    assert len(sigs) == 1 and sigs[0].trigger == "STOP" and sigs[0].position_effect == PositionEffect.CLOSE_LONG
+
+    close_req = OrderRequest(
+        instrument="CRUDEOIL",
+        canonical_symbol=sigs[0].canonical_symbol,
+        security_id=sigs[0].security_id,
+        expiry="2027-01-15",
+        asset_class="option",
+        option_type="CE",
+        strike_inr=7800.0,
+        trading_symbol=sigs[0].trading_symbol,
+        position_effect=PositionEffect.CLOSE_LONG,
+        units_per_lot=100,
+        total_units=100,
+        tick_size_inr=0.1,
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        lots=1,
+        limit_price=211.0,
+        reference_price=211.0,
+        exit_trigger="STOP",
+    )
+    close_rec = asyncio.run(c.paper_broker.place_order(close_req, market_bid=210.5, market_ask=211.5, contract_multiplier=100, tick_size_inr=0.1))
+    outcome = c.repo.save_order_execution(close_rec, close_position_id=res_open["position_id"], exit_reason="STOP")
+    assert outcome and outcome["action"] == "CLOSED"
+    assert outcome["gross_pnl_inr"] < 0
+    assert c.repo.has_open_option_position("CRUDEOIL", "CE") is False
+
+    with c.db.session() as s:
+        assert s.query(FillRow).count() == 2
+        closed_p = s.execute(select(PositionRow).where(PositionRow.position_id == res_open["position_id"])).scalar_one()
+        assert closed_p.status == "CLOSED"
+        assert closed_p.exit_reason == "STOP"
+
+    msg = format_exit_notification(
+        close_rec.model_dump(mode="json"),
+        entry_price=outcome["entry_price"],
+        exit_price=outcome["exit_price"],
+        gross_pnl_inr=outcome["gross_pnl_inr"],
+        total_fees_inr=outcome["total_fees_inr"],
+        net_pnl_inr=outcome["net_pnl_inr"],
+        exit_reason="STOP",
+    )
+    assert "AUTO EXIT — STOP" in msg and "CLOSE_LONG" in msg
