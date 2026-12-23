@@ -315,6 +315,21 @@ class McxClient(MarketDataPort):
     def _parse_contract(self, item: dict[str, Any], *, symbol_fallback: str = "CRUDEOIL") -> Contract:
         exp_str = str(item.get("expiryDate") or item.get("expiry") or "")
         exp_date = date.fromisoformat(exp_str[:10])
+        raw_opt = item.get("optionType")
+        opt_type = OptionType(str(raw_opt).upper()) if raw_opt and str(raw_opt).upper() in ("CE", "PE") else None
+        raw_strike = item.get("strikePrice") if item.get("strikePrice") is not None else item.get("strikeInr")
+        strike_val = float(raw_strike) if raw_strike is not None else None
+        inst_type = str(item.get("instrumentType") or ("OPTFUT" if opt_type else "FUTCOM"))
+        raw_asset = item.get("assetClass")
+        if raw_asset:
+            asset_cls = AssetClass(raw_asset)
+        elif opt_type is not None or inst_type.upper().startswith("OPT"):
+            asset_cls = AssetClass.OPTION
+        else:
+            asset_cls = AssetClass.FUTURE
+        raw_tick = item.get("tickSizeInr") if item.get("tickSizeInr") is not None else item.get("tickSize")
+        tick_inr = float(raw_tick) if raw_tick is not None else (0.1 if opt_type else 1.0)
+        tick_paise = int(item.get("tickSizePaise") if item.get("tickSizePaise") is not None else round(tick_inr * 100))
         return Contract(
             exchange=item.get("exchange", "MCX"),
             exchange_segment=item.get("segment", "MCX_COMM"),
@@ -322,13 +337,16 @@ class McxClient(MarketDataPort):
             underlying_symbol=item.get("underlyingSymbol", symbol_fallback),
             trading_symbol=item.get("tradingSymbol", f"{symbol_fallback}FUT"),
             canonical_symbol=item.get("canonicalSymbol", f"{symbol_fallback}@{exp_date.isoformat()}"),
-            instrument_type=item.get("instrumentType", "FUTCOM"),
-            asset_class=AssetClass(item.get("assetClass", "future")),
+            display_name=item.get("displayName") or item.get("name"),
+            instrument_type=inst_type,
+            asset_class=asset_cls,
             expiry_date=exp_date,
             expiry_month=item.get("expiryMonth", exp_date.strftime("%Y-%m")),
             contract_size_barrels=int(item.get("contractSizeBarrels", 100 if symbol_fallback == "CRUDEOIL" else 10)),
-            tick_size_paise=int(item.get("tickSizePaise", 100)),
-            tick_size_inr=float(item.get("tickSizeInr", 1.0)),
+            tick_size_paise=tick_paise,
+            tick_size_inr=tick_inr,
+            strike_inr=strike_val,
+            option_type=opt_type,
             provenance=Provenance.live(provider=self.readonly_provider_name),
         )
 
